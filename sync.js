@@ -1,0 +1,302 @@
+// Makes a Govee light follow the picture on a rooted LG webOS TV.
+// Runs on the TV itself (Node.js, no modules). Settings: config.json.
+//
+//   node sync.js                 run (the start-up hook does this)
+//   node sync.js pattern         show a test pattern on the light for 10 minutes
+//   node sync.js test image.ppm  print the zone colours for a picture (P6)
+'use strict';
+const net = require('net');
+const dgram = require('dgram');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const { spawn, execFile } = require('child_process');
+
+const log = (...a) => console.log(new Date().toISOString().slice(0, 19), ...a);
+const clip = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// ---------------------------------------------------------------- settings
+
+const DEFAULTS = {
+  saturation: 1.2, gamma: 1.5, brightness: 1.05, warmth: 1.6,
+  fps: 25, backend: 'libvtcapture',
+  piccap: '/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service',
+  control: { port: 8094, allow: [] },
+};
+const DEPTH = { left: .16, right: .16, top: .2, bottom: .2 };
+
+function loadConfig() {
+  const c = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')) };
+  c.control = { ...DEFAULTS.control, ...c.control };
+  if (!net.isIPv4(c.light || '')) throw new Error('"light" must be the IPv4 address of the light');
+  c.areas = areas(c.layout);
+  // The packet's length byte allows 84 zones at most.
+  if (!c.areas.length || c.areas.length > 84) throw new Error('"layout" must have 1 to 84 zones, has ' + c.areas.length);
+  return c;
+}
+
+// The part of the picture each zone looks at, as fractions: [x0, x1, y0, y1].
+function areas(layout) {
+  const out = [];
+  for (const part of layout || []) {
+    if (!(part.edge in DEPTH)) throw new Error('unknown edge "' + part.edge + '"');
+    const { from = 0, to = 1, depth = DEPTH[part.edge] } = part;
+    const n = part.at ? part.at.length : part.count;
+    if (!(n > 0)) throw new Error('each layout part needs "count" or "at"');
+    const spread = part.spread || Math.abs(to - from) / n / 2 + .02;
+    for (let i = 0; i < n; i++) {
+      const p = part.at ? part.at[i] : from + (to - from) * (i + .5) / n;
+      const a = clip(p - spread, 0, 1), b = clip(p + spread, 0, 1);
+      out.push({
+        left: [0, depth, a, b], right: [1 - depth, 1, a, b],
+        top: [a, b, 0, depth], bottom: [a, b, 1 - depth, 1],
+      }[part.edge]);
+    }
+  }
+  return out;
+}
+
+let cfg;
+try { cfg = loadConfig(); } catch (e) { console.error('config.json:', e.message); process.exit(1); }
+const ZONES = cfg.areas.length;
+
+// ----------------------------------------------------------------- colours
+
+// The picture without its black bars: [x0, x1, y0, y1] in pixels.
+function crop(px, o, w, h) {
+  const rows = new Uint16Array(h), cols = new Uint16Array(w);
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0, p = o + y * w * 3; x < w; x += 2, p += 6) {
+      if (px[p] > 12 || px[p + 1] > 12 || px[p + 2] > 12) { rows[y]++; cols[x]++; }
+    }
+  }
+  const span = (counts, size, other) => {
+    let first = -1, end = 0, used = 0;
+    for (let i = 0; i < size; i += 2) {
+      if (counts[i] > other / 2 * .02) { if (first < 0) first = i; end = i + 2; used++; }
+    }
+    return { first, end, enough: used >= size / 2 * .4 };
+  };
+  const x = span(cols, w, h), y = span(rows, h, w);
+  // Mostly black: a dark scene, not black bars.
+  return x.enough && y.enough ? [x.first, x.end, y.first, y.end] : [0, w, 0, h];
+}
+
+// Average colour (0-1) of each zone's area; colourful pixels count more.
+function zoneColours(px, o, w, h) {
+  const [x0, x1, y0, y1] = crop(px, o, w, h), W = x1 - x0, H = y1 - y0;
+  return cfg.areas.map(([xa, xb, ya, yb]) => {
+    let R = 0, G = 0, B = 0, T = 0;
+    const xEnd = x0 + (xb * W | 0), yEnd = y0 + (yb * H | 0);
+    for (let y = y0 + (ya * H | 0); y < yEnd; y += 2) {
+      let x = x0 + (xa * W | 0);
+      for (let p = o + (y * w + x) * 3; x < xEnd; x += 2, p += 6) {
+        const r = px[p], g = px[p + 1], b = px[p + 2];
+        const weight = Math.max(r, g, b) - Math.min(r, g, b) + 38;
+        R += r * weight; G += g * weight; B += b * weight; T += weight;
+      }
+    }
+    T = (T || 1) * 255;
+    const rgb = [R / T, G / T, B / T], grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
+    return rgb.map(v => clip(grey + (v - grey) * cfg.saturation, 0, 1));
+  });
+}
+
+// Brown, beige and skin look red on the light: lift green between red and yellow.
+function warm([r, g, b]) {
+  if (r > g && g > b) { const w = (g - b) / (r - b); g += (r - g) * w * (1 - w) * cfg.warmth; }
+  return [r | 0, g | 0, b | 0];
+}
+const toLed = zones => zones.map(c => warm(c.map(v => clip(Math.pow(v, cfg.gamma) * 255 * cfg.brightness, 0, 255))));
+
+if (process.argv[2] === 'test') {
+  const b = fs.readFileSync(process.argv[3]);
+  const m = /^P6\s(\d+)\s(\d+)\s255\s/.exec(b.slice(0, 40).toString('latin1'));
+  if (!m) { console.error('not a P6 .ppm picture'); process.exit(1); }
+  console.log(JSON.stringify(toLed(zoneColours(b, m[0].length, +m[1], +m[2]))));
+  process.exit();
+}
+
+// --------------------------------------------------------------- the light
+// Govee's LAN API (UDP 4003), plus its undocumented "razer" command, which
+// sets the colour of every zone at once.
+
+const udp = dgram.createSocket('udp4');
+udp.on('error', () => {});
+const send = (cmd, data) => udp.send(JSON.stringify({ msg: { cmd, data } }), 4003, cfg.light, () => {});
+function razer(op, payload) {
+  const b = [0xBB, 0, payload.length, op, ...payload];
+  b.push(b.reduce((x, y) => x ^ y));
+  send('razer', { pt: Buffer.from(b).toString('base64') });
+}
+const syncMode = v => razer(0xB1, [v ? 1 : 0]);
+const setZones = colours => razer(0xB0, [0, colours.length, ...colours.flat()]);
+const black = () => setZones(Array(ZONES).fill([0, 0, 0]));
+
+if (process.argv[2] === 'pattern') {
+  // Blocks of 4 zones: red green blue yellow pink cyan white, then again.
+  const C = [[90, 0, 0], [0, 90, 0], [0, 0, 110], [90, 60, 0], [90, 0, 80], [0, 80, 90], [70, 70, 70]];
+  const zones = Array.from({ length: ZONES }, (_, i) => C[(i >> 2) % C.length]);
+  console.log('Test pattern for 10 minutes, Ctrl+C stops it. Zone 0 is the first red one.');
+  send('turn', { value: 1 });
+  const t = setInterval(() => { syncMode(true); setZones(zones); }, 400);
+  const done = () => { clearInterval(t); black(); send('turn', { value: 0 }); setTimeout(() => { syncMode(false); setTimeout(() => process.exit(), 200); }, 500); };
+  process.on('SIGINT', done); process.on('SIGTERM', done); setTimeout(done, 600000);
+} else {
+  run();
+}
+
+function run() {
+  let on = false, smooth = null, capture = null, lastFrame = 0, lastSync = 0, frames = 0, fps = 0;
+
+  // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
+  // light confirms it, for 30 s at most. After that its app may overrule us.
+  let want = 0, until = 0;
+  const turn = v => { want = v; until = Date.now() + 30000; send('turn', { value: v }); };
+  const replies = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  replies.on('error', e => log('port 4002:', e.message));
+  replies.on('message', (m, from) => {
+    if (from.address !== cfg.light || !until) return;
+    let msg; try { msg = JSON.parse(m).msg; } catch (_) { return; }
+    if (!msg || msg.cmd !== 'devStatus' || !msg.data) return;
+    if (msg.data.onOff !== want) { send('turn', { value: want }); lastSync = 0; return; }
+    until = 0; log('light confirmed', want ? 'on' : 'off');
+    // Leaving sync mode while still lit would flash white.
+    if (!want) setTimeout(() => { if (!on) syncMode(false); }, 500);
+  });
+  replies.bind(4002);
+  setInterval(() => {
+    if (until && Date.now() > until) { until = 0; log('light never confirmed', want ? 'on' : 'off'); }
+    if (until) send('devStatus', {});
+  }, 700);
+
+  function show(zones) {
+    if (!on) return;
+    const now = Date.now(); lastFrame = now; frames++;
+    if (now - lastSync > 10000) { syncMode(true); lastSync = now; }
+    // Small changes are smoothed, big ones (a cut) go through at once.
+    smooth = !smooth ? zones : smooth.map((c, i) => {
+      const d = c.map((v, k) => zones[i][k] - v);
+      const a = Math.min(.9, .35 + 4 * Math.max(...d.map(Math.abs)));
+      return c.map((v, k) => v + d[k] * a);
+    });
+    setZones(toLed(smooth));
+  }
+
+  function startCapture() {
+    if (!on || capture) return;
+    const p = capture = spawn('./hyperion-webos', ['-a', '127.0.0.1', '-f', String(cfg.fps), '-G', '-b', cfg.backend],
+      { cwd: cfg.piccap, env: { ...process.env, LD_LIBRARY_PATH: cfg.piccap }, stdio: 'ignore' });
+    const gone = why => {
+      if (capture !== p) return;
+      capture = null;
+      if (on) { log('capture stopped:', why); setTimeout(startCapture, 3000); }
+    };
+    p.on('error', e => gone(e.message)); p.on('exit', code => gone('exit ' + code));
+  }
+
+  function start() {
+    if (on) return;
+    on = true; smooth = null; lastFrame = Date.now(); lastSync = 0;
+    log('on'); turn(1); startCapture();
+    // The light comes on in its own white: hold it dark until the first picture.
+    const t0 = Date.now(), hold = setInterval(() => {
+      if (!on || smooth || Date.now() - t0 > 6000) return clearInterval(hold);
+      syncMode(true); black();
+    }, 60);
+  }
+
+  function stop(why) {
+    if (!on) return;
+    on = false; log('off:', why);
+    if (capture) { const p = capture; p.kill('SIGINT'); setTimeout(() => p.kill('SIGKILL'), 2000); }
+    black(); turn(0);
+  }
+
+  // ------------------------------------------------------- follow the TV
+  // "Active", "Screen Off" (sound only)... = on; standby or suspend = off.
+  const tvState = cb => execFile('/usr/bin/luna-send',
+    ['-n', '1', 'luna://com.webos.service.tvpower/power/getPowerState', '{}'], { timeout: 4000 }, (e, out) => {
+      let s = ''; try { s = JSON.parse(out).state || ''; } catch (_) {}
+      cb(s, /standby|suspend|power ?off/i.test(s));
+    });
+  const NO_AUTO = path.join(__dirname, 'no-auto'); // this file exists = "auto off"
+  const auto = () => !fs.existsSync(NO_AUTO);
+  let tvWasOn = false;
+  setInterval(() => {
+    if (on && Date.now() - lastFrame > 60000) stop('no picture for a minute');
+    tvState((s, off) => {
+      if (!s) return; // no answer: change nothing
+      if (!off && !tvWasOn && auto()) start();
+      if (off && on) stop('TV ' + s);
+      if (off === tvWasOn) log('TV', s);
+      tvWasOn = !off;
+    });
+  }, 2500);
+  setInterval(() => { fps = frames / 10; frames = 0; }, 10000);
+  const end = () => { stop('program stopped'); setTimeout(() => process.exit(), 2200); };
+  process.on('SIGTERM', end); process.on('SIGINT', end); process.on('SIGHUP', () => {});
+
+  // ------------------------------------------------------ remote control
+  const allowed = ['127.0.0.1', ...cfg.control.allow];
+  http.createServer((q, a) => {
+    if (!allowed.includes(q.socket.remoteAddress)) return q.socket.destroy();
+    const reply = (code = 200) => {
+      a.writeHead(code, { 'Content-Type': 'application/json' });
+      a.end(JSON.stringify({ on, auto: auto(), fps }) + '\n');
+    };
+    if (q.method !== 'POST') return reply();
+    let body = '';
+    q.on('data', d => { body += d; if (body.length > 100) q.destroy(); });
+    q.on('end', () => {
+      if (body === 'off') { stop('by hand'); return reply(); }
+      if (body === 'on') return tvState((s, off) => { if (off) return reply(409); start(); reply(); });
+      if (body !== 'auto on' && body !== 'auto off') return reply(400);
+      try {
+        if (body === 'auto off') fs.writeFileSync(NO_AUTO, ''); else if (!auto()) fs.unlinkSync(NO_AUTO);
+      } catch (e) { log(body, e.message); return reply(500); }
+      log(body); reply();
+    });
+  }).listen(cfg.control.port, cfg.control.allow.length ? '0.0.0.0' : '127.0.0.1', () => log('waiting for the TV'));
+
+  // ------------------------------------------------ pictures from PicCap
+  // hyperion-webos sends them as Hyperion flatbuffers: RGB in one image.
+  const field = (b, t, n) => {
+    const v = t - b.readInt32LE(t), o = 4 + 2 * n;
+    if (o >= b.readUInt16LE(v)) return 0;
+    const f = b.readUInt16LE(v + o);
+    return f ? t + f : 0;
+  };
+  const ref = (b, o) => o + b.readUInt32LE(o);
+  function picture(m) {
+    const t = ref(m, 0), type = field(m, t, 0);
+    if (!type || m[type] !== 2) return; // 2 = image
+    const image = ref(m, field(m, ref(m, field(m, t, 1)), 1));
+    const data = ref(m, field(m, image, 0)), size = m.readUInt32LE(data);
+    const w = m.readInt32LE(field(m, image, 1)), h = m.readInt32LE(field(m, image, 2));
+    if (w * h * 3 === size) show(zoneColours(m, data + 4, w, h));
+  }
+  // The "registered" answer that Hyperion would give.
+  const ANSWER = Buffer.alloc(32);
+  ANSWER.writeUInt32BE(28, 0); ANSWER.writeUInt32LE(16, 4);
+  [10, 12, 0, 4, 8, 0].forEach((v, i) => ANSWER.writeUInt16LE(v, 8 + 2 * i));
+  ANSWER.writeInt32LE(12, 20); ANSWER.writeInt32LE(-1, 24); ANSWER.writeInt32LE(150, 28);
+
+  net.createServer(c => {
+    let parts = [], have = 0;
+    c.setNoDelay(true); c.on('error', () => {});
+    c.on('data', d => {
+      parts.push(d); have += d.length;
+      while (have >= 4) {
+        if (parts[0].length < 4) parts = [Buffer.concat(parts)];
+        const size = parts[0].readUInt32BE(0);
+        if (size > 4e6) return c.destroy();
+        if (have < 4 + size) return;
+        const all = parts.length > 1 ? Buffer.concat(parts) : parts[0], rest = all.subarray(4 + size);
+        parts = rest.length ? [rest] : []; have = rest.length;
+        try { picture(all.subarray(4, 4 + size)); } catch (e) { log('bad picture:', e.message); }
+        c.write(ANSWER);
+      }
+    });
+  }).listen(19400, '127.0.0.1');
+}

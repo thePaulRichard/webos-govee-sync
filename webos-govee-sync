@@ -1,0 +1,4 @@
+#!/bin/sh
+# Start-up hook: copy to /var/lib/webosbrew/init.d/ (executable).
+setsid sh -c 'while :; do node /home/root/webos-govee-sync/sync.js; sleep 10; done' > /tmp/webos-govee-sync.log 2>&1 < /dev/null &
+exit 0

@@ -1,0 +1,169 @@
+# webos-govee-sync
+
+Makes a Govee light follow the picture on a **rooted LG webOS TV**. It runs on
+the TV itself: no PC, no server, no HDMI box, no cloud.
+
+```
+picture -> PicCap's hyperion-webos -> sync.js -> your light (local network)
+           '------------ on the TV -----------'
+```
+
+- Starts and stops with the TV
+- 25 updates a second, each zone of the light with its own colour
+- Ignores the black bars in films
+- One small Node.js file, using the Node.js that is already on the TV
+
+## Tested with
+
+| | |
+|---|---|
+| TV | LG 50UR81006LJ |
+| Light | Govee Glide H6062 (28 zones) |
+| Picture from | an Apple TV over HDMI (Netflix, YouTube, Jellyfin), HDR10 included |
+
+That is one TV and one light. Not tested: the TV's **own** apps (protected
+video may come out black), Dolby Vision, other TVs, other Govee lights. Other
+lights need Govee's LAN Control and the `razer` command. If you try one, please
+open an issue and say how it went.
+
+## Before you start
+
+- **Rooting a TV is at your own risk.** This project doesn't root anything.
+- **Govee may not like it.** It emailed me about "high-frequency access" to a
+  light on the local network and said that it would restrict the device. I now
+  block my light's internet access in the router; it keeps working locally, but
+  the Govee app can't reach it from outside.
+- This is unofficial, and has nothing to do with Govee or LG.
+
+You need:
+
+1. A rooted TV with [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)
+   and SSH turned on in it.
+2. [PicCap](https://github.com/TBSniller/piccap), installed from Homebrew
+   Channel. Leave its own autostart **off**: this program starts the capture.
+3. **LAN Control** turned on for the light, in the Govee Home app.
+4. A fixed address for the light (a DHCP reservation in your router).
+
+## Install
+
+On your computer, make the settings file and put the light's address in it:
+
+```sh
+cp examples/around-the-tv.json config.json
+```
+
+Copy everything to the TV and start it (change `TV` to its address):
+
+```sh
+TV=root@192.168.1.20
+tar cf - sync.js config.json webos-govee-sync | ssh $TV '
+  mkdir -p /home/root/webos-govee-sync && cd /home/root/webos-govee-sync && tar xf - &&
+  cp webos-govee-sync /var/lib/webosbrew/init.d/ && chmod 755 /var/lib/webosbrew/init.d/webos-govee-sync &&
+  /var/lib/webosbrew/init.d/webos-govee-sync'
+```
+
+It now starts whenever the TV does. After the TV has been fully off, the lights
+take about a minute, because Homebrew Channel starts late in the TV's boot.
+
+The log is `/tmp/webos-govee-sync.log` on the TV. After changing `config.json`,
+copy it again and restart the TV.
+
+**Remove:** delete `/var/lib/webosbrew/init.d/webos-govee-sync` and
+`/home/root/webos-govee-sync`, then restart the TV.
+
+## Settings (`config.json`)
+
+| Setting | Default | |
+|---|---|---|
+| `light` | | IPv4 address of the light (required) |
+| `layout` | | which zone looks at which part of the picture (required) |
+| `saturation` | 1.2 | more = stronger colours |
+| `gamma` | 1.5 | more = darker dark scenes; also pushes gold towards red |
+| `brightness` | 1.05 | |
+| `warmth` | 1.6 | keeps brown and gold from looking red; 0 = off, 4 at most |
+| `fps` | 25 | |
+| `backend` | `libvtcapture` | hyperion-webos video backend; other TVs may need another |
+| `piccap` | PicCap's folder | where `hyperion-webos` is |
+| `control` | this TV only | see below |
+
+### Layout
+
+A list of parts, in the order of the light's zones, starting at the end with the
+cable:
+
+```json
+{ "edge": "left", "count": 8, "from": 1, "to": 0 }
+```
+
+= the next 8 zones follow the left edge of the picture, from the bottom (1) to
+the top (0). For `top` and `bottom`, 0 is left and 1 is right. Optional:
+
+- `depth`: how far into the picture to look (0.16 at the sides, 0.2 at the top
+  and bottom)
+- `spread`: how much of the edge each zone covers, to each side of its centre
+- `at`: a list of positions instead of `count`/`from`/`to`, for uneven zones
+
+Examples: [around the TV](examples/around-the-tv.json) and
+[lying on the table](examples/on-the-table.json).
+
+To see which zone is where, show a test pattern and take a photo. Blocks of 4
+zones light up red, green, blue, yellow, pink, cyan and white. On the TV:
+
+```sh
+curl -d off http://127.0.0.1:8094/
+node /home/root/webos-govee-sync/sync.js pattern
+```
+
+## Switch it from Home Assistant
+
+Let its address in with `"control": { "allow": ["192.168.1.10"] }`. There is no
+password, so only list addresses you trust. Then `POST` one of these to
+`http://<TV>:8094/`:
+
+| | |
+|---|---|
+| `on` / `off` | now; `off` lasts until the TV is next turned on |
+| `auto on` / `auto off` | whether the lights start with the TV |
+
+`GET` answers `{"on":true,"auto":true,"fps":25}`.
+
+```yaml
+rest_command:
+  tv_lights:
+    url: http://192.168.1.20:8094/
+    method: post
+    payload: "{{ body }}"
+
+rest:
+  - resource: http://192.168.1.20:8094/
+    scan_interval: 5
+    binary_sensor:
+      - name: TV lights on
+        value_template: "{{ value_json.on }}"
+
+template:
+  - switch:
+      - name: TV lights
+        state: "{{ is_state('binary_sensor.tv_lights_on', 'on') }}"
+        availability: "{{ has_value('binary_sensor.tv_lights_on') }}"
+        turn_on:
+          - action: rest_command.tv_lights
+            data: { body: "on" }
+          - action: homeassistant.update_entity
+            target: { entity_id: binary_sensor.tv_lights_on }
+        turn_off:
+          - action: rest_command.tv_lights
+            data: { body: "off" }
+          - action: homeassistant.update_entity
+            target: { entity_id: binary_sensor.tv_lights_on }
+```
+
+## Thanks
+
+To [webosbrew](https://www.webosbrew.org/), and the authors of PicCap and
+[hyperion-webos](https://github.com/webosbrew/hyperion-webos), who did the hard
+part: getting the picture out of the TV.
+
+## Licence
+
+[MIT](LICENSE)

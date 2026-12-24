@@ -80,7 +80,9 @@ copy it again and restart the TV.
 | `saturation` | 1.2 | more = stronger colours |
 | `gamma` | 1.5 | more = darker dark scenes; also pushes gold towards red |
 | `brightness` | 1.05 | |
-| `warmth` | 1.6 | keeps brown and gold from looking red; 0 = off, 4 at most |
+| `warmth` | 2.6 | keeps brown and gold from looking red; 0 = off, 4 at most |
+| `white` | [1, 1, 1] | red, green and blue of white, 0 to 1. My light's white looked bluish next to the TV: [0.96, 1, 0.9] fixed that |
+| `joints` | [] | zones after which a new section of the light starts, see below |
 | `fps` | 25 | |
 | `backend` | `libvtcapture` | hyperion-webos video backend; other TVs may need another |
 | `piccap` | PicCap's folder | where `hyperion-webos` is |
@@ -105,6 +107,10 @@ the top (0). For `top` and `bottom`, 0 is left and 1 is right. Optional:
 
 Examples: [around the TV](examples/around-the-tv.json) and
 [lying on the table](examples/on-the-table.json).
+
+Light doesn't pass from one section of the light to the next, so two different
+colours there make a hard line. `"joints": [3, 12, 21]` gives both sides of the
+joints after zones 3, 12 and 21 the same colour (zones count from 0).
 
 To see which zone is where, show a test pattern and take a photo. Blocks of 4
 zones light up red, green, blue, yellow, pink, cyan and white. On the TV:

@@ -18,7 +18,7 @@ const clip = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 // ---------------------------------------------------------------- settings
 
 const DEFAULTS = {
-  saturation: 1.2, gamma: 1.5, brightness: 1.05, warmth: 1.6,
+  saturation: 1.2, gamma: 1.5, brightness: 1.05, warmth: 2.6, white: [1, 1, 1], joints: [],
   fps: 25, backend: 'libvtcapture',
   piccap: '/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service',
   control: { port: 8094, allow: [] },
@@ -32,6 +32,8 @@ function loadConfig() {
   c.areas = areas(c.layout);
   // The packet's length byte allows 84 zones at most.
   if (!c.areas.length || c.areas.length > 84) throw new Error('"layout" must have 1 to 84 zones, has ' + c.areas.length);
+  if (!Array.isArray(c.white) || c.white.length !== 3 || !c.white.every(v => v >= 0 && v <= 1)) throw new Error('"white" must be three numbers from 0 to 1');
+  if (!Array.isArray(c.joints) || !c.joints.every(k => Number.isInteger(k) && k >= 0 && k < c.areas.length - 1)) throw new Error('"joints" must be zone numbers, from 0 to ' + (c.areas.length - 2));
   return c;
 }
 
@@ -82,11 +84,13 @@ function crop(px, o, w, h) {
   return x.enough && y.enough ? [x.first, x.end, y.first, y.end] : [0, w, 0, h];
 }
 
-// Average colour (0-1) of each zone's area; colourful pixels count more.
+// Average colour (0-1) of each zone's area. Colourful pixels count more for the
+// colour, but not for the brightness: a small red tag on a black jacket must
+// not light up a whole zone.
 function zoneColours(px, o, w, h) {
   const [x0, x1, y0, y1] = crop(px, o, w, h), W = x1 - x0, H = y1 - y0;
-  return cfg.areas.map(([xa, xb, ya, yb]) => {
-    let R = 0, G = 0, B = 0, T = 0;
+  return blend(cfg.areas.map(([xa, xb, ya, yb]) => {
+    let R = 0, G = 0, B = 0, T = 0, r0 = 0, g0 = 0, b0 = 0, n = 0;
     const xEnd = x0 + (xb * W | 0), yEnd = y0 + (yb * H | 0);
     for (let y = y0 + (ya * H | 0); y < yEnd; y += 2) {
       let x = x0 + (xa * W | 0);
@@ -94,12 +98,26 @@ function zoneColours(px, o, w, h) {
         const r = px[p], g = px[p + 1], b = px[p + 2];
         const weight = Math.max(r, g, b) - Math.min(r, g, b) + 38;
         R += r * weight; G += g * weight; B += b * weight; T += weight;
+        r0 += r; g0 += g; b0 += b; n++;
       }
     }
-    T = (T || 1) * 255;
+    const dim = Math.min(1, Math.max(r0, g0, b0) / (n || 1) / (Math.max(R, G, B) / (T || 1) || 1));
+    T = (T || 1) * 255 / (dim || 1);
     const rgb = [R / T, G / T, B / T], grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
     return rgb.map(v => clip(grey + (v - grey) * cfg.saturation, 0, 1));
-  });
+  }));
+}
+
+// Mix each zone with its neighbours, so one can't stand out as a hard block.
+function blend(zones) {
+  const mix = zones.map((c, i) => c.map((v, j) => v / 2 + ((zones[i - 1] || c)[j] + (zones[i + 1] || c)[j]) / 4));
+  // No light passes a joint: same colour on both sides of it, then fade away.
+  for (const k of cfg.joints) {
+    const m = mix[k].map((v, j) => (v + mix[k + 1][j]) / 2);
+    mix[k] = m; mix[k + 1] = m;
+    for (const i of [k - 1, k + 2]) if (mix[i]) mix[i] = mix[i].map((v, j) => (v + m[j]) / 2);
+  }
+  return mix;
 }
 
 // Brown, beige and skin look red on the light: lift green between red and yellow.
@@ -107,7 +125,7 @@ function warm([r, g, b]) {
   if (r > g && g > b) { const w = (g - b) / (r - b); g += (r - g) * w * (1 - w) * cfg.warmth; }
   return [r | 0, g | 0, b | 0];
 }
-const toLed = zones => zones.map(c => warm(c.map(v => clip(Math.pow(v, cfg.gamma) * 255 * cfg.brightness, 0, 255))));
+const toLed = zones => zones.map(c => warm(c.map(v => clip(Math.pow(v, cfg.gamma) * 255 * cfg.brightness, 0, 255))).map((v, i) => Math.round(v * cfg.white[i])));
 
 if (process.argv[2] === 'test') {
   const b = fs.readFileSync(process.argv[3]);

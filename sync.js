@@ -27,10 +27,20 @@ const DEFAULTS = {
 };
 const DEPTH = { left: .16, right: .16, top: .2, bottom: .2 };
 
+// Throws unless v is a number (not text) from lo to hi.
+function number(name, v, lo, hi) {
+  if (!Number.isFinite(v) || v < lo || v > hi) throw new Error('"' + name + '" must be a number from ' + lo + ' to ' + hi + ', is ' + JSON.stringify(v));
+}
+
 function loadConfig() {
   const c = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')) };
   c.control = { ...DEFAULTS.control, ...c.control };
   if (!net.isIPv4(c.light || '')) throw new Error('"light" must be the IPv4 address of the light');
+  number('saturation', c.saturation, 0, 10); number('gamma', c.gamma, .1, 10);
+  number('brightness', c.brightness, 0, 10); number('warmth', c.warmth, 0, 4); number('fps', c.fps, 1, 60);
+  for (const k of ['backend', 'piccap']) if (!c[k] || typeof c[k] !== 'string') throw new Error('"' + k + '" must be text');
+  number('control.port', c.control.port, 1, 65535);
+  if (!Array.isArray(c.control.allow) || !c.control.allow.every(a => typeof a === 'string' && net.isIPv4(a))) throw new Error('"control.allow" must be a list of IPv4 addresses, like ["192.168.1.10"]');
   c.areas = areas(c.layout);
   // The packet's length byte allows 84 zones at most.
   if (!c.areas.length || c.areas.length > 84) throw new Error('"layout" must have 1 to 84 zones, has ' + c.areas.length);
@@ -42,11 +52,15 @@ function loadConfig() {
 // The part of the picture each zone looks at, as fractions: [x0, x1, y0, y1].
 function areas(layout) {
   const out = [];
-  for (const part of layout || []) {
-    if (!(part.edge in DEPTH)) throw new Error('unknown edge "' + part.edge + '"');
+  if (!Array.isArray(layout)) throw new Error('"layout" must be a list of parts');
+  for (const part of layout) {
+    if (!Object.keys(DEPTH).includes(part.edge)) throw new Error('unknown edge "' + part.edge + '"');
     const { from = 0, to = 1, depth = DEPTH[part.edge] } = part;
     const n = part.at ? part.at.length : part.count;
-    if (!(n > 0)) throw new Error('each layout part needs "count" or "at"');
+    if (!Number.isInteger(n) || n < 1 || (part.at && !Array.isArray(part.at))) throw new Error('each layout part needs "count" (a whole number) or "at" (a list)');
+    number('from', from, 0, 1); number('to', to, 0, 1); number('depth', depth, .01, 1);
+    if (part.spread !== undefined) number('spread', part.spread, 0, 1);
+    if (part.at) part.at.forEach(v => number('at', v, 0, 1));
     const spread = part.spread || Math.abs(to - from) / n / 2 + .02;
     for (let i = 0; i < n; i++) {
       const p = part.at ? part.at[i] : from + (to - from) * (i + .5) / n;

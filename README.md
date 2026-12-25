@@ -73,7 +73,8 @@ take about a minute, because Homebrew Channel starts late in the TV's boot.
 
 The log is `/tmp/webos-govee-sync.log` on the TV. After changing `config.json`,
 copy it again and run `/var/lib/webosbrew/init.d/webos-govee-sync` on the TV:
-it stops the running copy and starts a new one.
+it stops the running copy and starts a new one. If a setting is wrong, the lights
+stay off and the log says which one.
 
 If no picture arrives for a minute the light goes off, and comes back with the
 picture.

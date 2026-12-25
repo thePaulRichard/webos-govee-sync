@@ -43,6 +43,8 @@ You need:
    Channel. Leave its own autostart **off**: this program starts the capture.
 3. **LAN Control** turned on for the light, in the Govee Home app.
 4. A fixed address for the light (a DHCP reservation in your router).
+5. Node.js 11 or newer on the TV, which older TVs may not have. To check, run
+   `node --version` on the TV. Mine has 16.
 
 ## Install
 
@@ -51,6 +53,10 @@ On your computer, make the settings file and put the light's address in it:
 ```sh
 cp examples/around-the-tv.json config.json
 ```
+
+The examples are for a light with 28 zones. If yours has another number, change
+the `count` numbers (or the `at` list) so that they add up to it, see
+[Layout](#layout).
 
 Copy everything to the TV and start it (change `TV` to its address):
 

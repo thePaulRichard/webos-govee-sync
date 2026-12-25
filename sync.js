@@ -79,9 +79,17 @@ function crop(px, o, w, h) {
     }
     return { first, end, enough: used >= size / 2 * .4 };
   };
+  // The picture is always centred. If little is lit beyond the larger black
+  // border, mirrored to the other side, that is a volume bar or a banner: ignore it.
+  const centre = ({ first, end }, counts, size, other) => {
+    const border = Math.max(first, size - end); let lit = 0;
+    if (first < 0 || size - 2 * border < size * .4) return [first, end];
+    for (let i = 0; i < size; i += 2) if (i < border || i >= size - border) lit += counts[i];
+    return lit < border * other / 4 * .35 ? [border, size - border] : [first, end];
+  };
   const x = span(cols, w, h), y = span(rows, h, w);
   // Mostly black: a dark scene, not black bars.
-  return x.enough && y.enough ? [x.first, x.end, y.first, y.end] : [0, w, 0, h];
+  return x.enough && y.enough ? [...centre(x, cols, w, h), ...centre(y, rows, h, w)] : [0, w, 0, h];
 }
 
 // Average colour (0-1) of each zone's area. Colourful pixels count more for the
@@ -165,7 +173,7 @@ if (process.argv[2] === 'pattern') {
 }
 
 function run() {
-  let on = false, smooth = null, capture = null, lastFrame = 0, lastSync = 0, frames = 0, fps = 0;
+  let closing = false, on = false, smooth = null, capture = null, lastFrame = 0, lastSync = 0, frames = 0, fps = 0;
 
   // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
   // light confirms it, for 30 s at most. After that its app may overrule us.
@@ -214,7 +222,7 @@ function run() {
   }
 
   function start() {
-    if (on) return;
+    if (on || closing) return;
     on = true; smooth = null; lastFrame = Date.now(); lastSync = 0;
     log('on'); turn(1); startCapture();
     // The light comes on in its own white: hold it dark until the first picture.
@@ -252,7 +260,7 @@ function run() {
     });
   }, 2500);
   setInterval(() => { fps = frames / 10; frames = 0; }, 10000);
-  const end = () => { stop('program stopped'); setTimeout(() => process.exit(), 2200); };
+  const end = () => { closing = true; stop('program stopped'); setTimeout(() => process.exit(), 2200); };
   process.on('SIGTERM', end); process.on('SIGINT', end); process.on('SIGHUP', () => {});
 
   // ------------------------------------------------------ remote control
@@ -268,6 +276,7 @@ function run() {
     q.on('data', d => { body += d; if (body.length > 100) q.destroy(); });
     q.on('end', () => {
       if (body === 'off') { stop('by hand'); return reply(); }
+      if (body === 'on' && closing) return reply(503);
       if (body === 'on') return tvState((s, off) => { if (off) return reply(409); start(); reply(); });
       if (body !== 'auto on' && body !== 'auto off') return reply(400);
       try {

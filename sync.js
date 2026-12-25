@@ -14,6 +14,8 @@ const { spawn, execFile } = require('child_process');
 
 const log = (...a) => console.log(new Date().toISOString().slice(0, 19), ...a);
 const clip = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+// Milliseconds, for timers. Not Date.now(): the TV corrects its clock after booting.
+const clock = () => process.uptime() * 1000;
 
 // ---------------------------------------------------------------- settings
 
@@ -65,6 +67,7 @@ const ZONES = cfg.areas.length;
 // ----------------------------------------------------------------- colours
 
 // The picture without its black bars: [x0, x1, y0, y1] in pixels.
+let lastCrop = null;
 function crop(px, o, w, h) {
   const rows = new Uint16Array(h), cols = new Uint16Array(w);
   for (let y = 0; y < h; y += 2) {
@@ -75,7 +78,7 @@ function crop(px, o, w, h) {
   const span = (counts, size, other) => {
     let first = -1, end = 0, used = 0;
     for (let i = 0; i < size; i += 2) {
-      if (counts[i] > other / 2 * .02) { if (first < 0) first = i; end = i + 2; used++; }
+      if (counts[i] > other / 2 * .02) { if (first < 0) first = i; end = Math.min(size, i + 2); used++; }
     }
     return { first, end, enough: used >= size / 2 * .4 };
   };
@@ -88,8 +91,9 @@ function crop(px, o, w, h) {
     return lit < border * other / 4 * .35 ? [border, size - border] : [first, end];
   };
   const x = span(cols, w, h), y = span(rows, h, w);
-  // Mostly black: a dark scene, not black bars.
-  return x.enough && y.enough ? [...centre(x, cols, w, h), ...centre(y, rows, h, w)] : [0, w, 0, h];
+  if (x.enough && y.enough) lastCrop = { w, h, box: [...centre(x, cols, w, h), ...centre(y, rows, h, w)] };
+  // Mostly black: a dark scene says nothing about black bars, so keep what we had.
+  return lastCrop && lastCrop.w === w && lastCrop.h === h ? lastCrop.box : [0, w, 0, h];
 }
 
 // Average colour (0-1) of each zone's area. Colourful pixels count more for the
@@ -173,33 +177,36 @@ if (process.argv[2] === 'pattern') {
 }
 
 function run() {
-  let closing = false, on = false, smooth = null, capture = null, lastFrame = 0, lastSync = 0, frames = 0, fps = 0;
+  let closing = false, on = false, smooth = null, capture = null, lastFrame = 0, lastSync = -Infinity, frames = 0, fps = 0;
+  let waiting = false; // on, but no picture for a minute: light off until there is one
 
   // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
   // light confirms it, for 30 s at most. After that its app may overrule us.
   let want = 0, until = 0;
-  const turn = v => { want = v; until = Date.now() + 30000; send('turn', { value: v }); };
+  const turn = v => { want = v; until = clock() + 30000; send('turn', { value: v }); };
   const replies = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   replies.on('error', e => log('port 4002:', e.message));
   replies.on('message', (m, from) => {
     if (from.address !== cfg.light || !until) return;
     let msg; try { msg = JSON.parse(m).msg; } catch (_) { return; }
     if (!msg || msg.cmd !== 'devStatus' || !msg.data) return;
-    if (msg.data.onOff !== want) { send('turn', { value: want }); lastSync = 0; return; }
+    if (msg.data.onOff !== want) { send('turn', { value: want }); lastSync = -Infinity; return; }
     until = 0; log('light confirmed', want ? 'on' : 'off');
     // Leaving sync mode while still lit would flash white.
-    if (!want) setTimeout(() => { if (!on) syncMode(false); }, 500);
+    if (!want) setTimeout(() => { if (!want) syncMode(false); }, 500);
   });
   replies.bind(4002);
   setInterval(() => {
-    if (until && Date.now() > until) { until = 0; log('light never confirmed', want ? 'on' : 'off'); }
+    if (until && clock() > until) { until = 0; log('light never confirmed', want ? 'on' : 'off'); }
     if (until) send('devStatus', {});
   }, 700);
 
   function show(zones) {
     if (!on) return;
-    const now = Date.now(); lastFrame = now; frames++;
-    if (now - lastSync > 10000) { syncMode(true); lastSync = now; }
+    const now = clock(); lastFrame = now; frames++;
+    if (waiting) { waiting = false; smooth = null; lastSync = -Infinity; log('picture is back'); turn(1); }
+    // Until the light confirms that it is on, it may have missed this.
+    if (now - lastSync > (until ? 100 : 10000)) { syncMode(true); lastSync = now; }
     // Small changes are smoothed, big ones (a cut) go through at once.
     smooth = !smooth ? zones : smooth.map((c, i) => {
       const d = c.map((v, k) => zones[i][k] - v);
@@ -216,18 +223,32 @@ function run() {
     const gone = why => {
       if (capture !== p) return;
       capture = null;
-      if (on) { log('capture stopped:', why); setTimeout(startCapture, 3000); }
+      if (on) { log('capture stopped:', why); setTimeout(startCapture, waiting ? 30000 : 3000); }
     };
     p.on('error', e => gone(e.message)); p.on('exit', code => gone('exit ' + code));
   }
 
+  // If this program was killed, its capture may still run, and would feed the
+  // light together with the new one. Only call this once the ports are ours.
+  function killLeftovers() {
+    for (const pid of fs.readdirSync('/proc').filter(d => /^\d+$/.test(d))) {
+      const ours = () => {
+        try { return fs.readFileSync('/proc/' + pid + '/cmdline', 'latin1').startsWith('./hyperion-webos\0-a\x00127.0.0.1\0'); } catch (_) { return false; }
+      };
+      const kill = signal => { try { process.kill(+pid, signal); } catch (_) {} };
+      if (!ours() || (capture && capture.pid === +pid)) continue;
+      log('stopping a capture left behind:', pid); kill('SIGINT');
+      setTimeout(() => { if (ours() && !(capture && capture.pid === +pid)) kill('SIGKILL'); }, 2000);
+    }
+  }
+
   function start() {
     if (on || closing) return;
-    on = true; smooth = null; lastFrame = Date.now(); lastSync = 0;
+    on = true; waiting = false; smooth = lastCrop = null; lastFrame = clock(); lastSync = -Infinity;
     log('on'); turn(1); startCapture();
     // The light comes on in its own white: hold it dark until the first picture.
-    const t0 = Date.now(), hold = setInterval(() => {
-      if (!on || smooth || Date.now() - t0 > 6000) return clearInterval(hold);
+    const t0 = clock(), hold = setInterval(() => {
+      if (!on || smooth || clock() - t0 > 6000) return clearInterval(hold);
       syncMode(true); black();
     }, 60);
   }
@@ -250,7 +271,7 @@ function run() {
   const auto = () => !fs.existsSync(NO_AUTO);
   let tvWasOn = false;
   setInterval(() => {
-    if (on && Date.now() - lastFrame > 60000) stop('no picture for a minute');
+    if (on && !waiting && clock() - lastFrame > 60000) { waiting = true; log('no picture for a minute, light off until there is one'); black(); turn(0); }
     tvState((s, off) => {
       if (!s) return; // no answer: change nothing
       if (!off && !tvWasOn && auto()) start();
@@ -262,6 +283,8 @@ function run() {
   setInterval(() => { fps = frames / 10; frames = 0; }, 10000);
   const end = () => { closing = true; stop('program stopped'); setTimeout(() => process.exit(), 2200); };
   process.on('SIGTERM', end); process.on('SIGINT', end); process.on('SIGHUP', () => {});
+
+  const busy = e => { log('cannot start, is it running already?', e.message); process.exit(1); };
 
   // ------------------------------------------------------ remote control
   const allowed = ['127.0.0.1', ...cfg.control.allow];
@@ -284,7 +307,7 @@ function run() {
       } catch (e) { log(body, e.message); return reply(500); }
       log(body); reply();
     });
-  }).listen(cfg.control.port, cfg.control.allow.length ? '0.0.0.0' : '127.0.0.1', () => log('waiting for the TV'));
+  }).on('error', busy).listen(cfg.control.port, cfg.control.allow.length ? '0.0.0.0' : '127.0.0.1', () => log('waiting for the TV'));
 
   // ------------------------------------------------ pictures from PicCap
   // hyperion-webos sends them as Hyperion flatbuffers: RGB in one image.
@@ -325,5 +348,5 @@ function run() {
         c.write(ANSWER);
       }
     });
-  }).listen(19400, '127.0.0.1');
+  }).on('error', busy).listen(19400, '127.0.0.1', killLeftovers);
 }

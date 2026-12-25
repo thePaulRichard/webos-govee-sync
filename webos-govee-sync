@@ -1,4 +1,10 @@
 #!/bin/sh
 # Start-up hook: copy to /var/lib/webosbrew/init.d/ (executable).
-setsid sh -c 'while :; do node /home/root/webos-govee-sync/sync.js; sleep 10; done' > /tmp/webos-govee-sync.log 2>&1 < /dev/null &
+# Running it again stops the copy that is running and starts a new one.
+RUN='while :; do node /home/root/webos-govee-sync/sync.js; sleep 10; done'
+for p in $(pgrep -f "^sh -c $RUN"); do
+  kill -- "-$p"
+  for i in 1 2 3 4 5; do kill -0 "-$p" 2>/dev/null && sleep 1; done
+done
+setsid sh -c "$RUN" > /tmp/webos-govee-sync.log 2>&1 < /dev/null &
 exit 0

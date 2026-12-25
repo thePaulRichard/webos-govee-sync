@@ -66,7 +66,11 @@ It now starts whenever the TV does. After the TV has been fully off, the lights
 take about a minute, because Homebrew Channel starts late in the TV's boot.
 
 The log is `/tmp/webos-govee-sync.log` on the TV. After changing `config.json`,
-copy it again and restart the TV.
+copy it again and run `/var/lib/webosbrew/init.d/webos-govee-sync` on the TV:
+it stops the running copy and starts a new one.
+
+If no picture arrives for a minute the light goes off, and comes back with the
+picture.
 
 **Remove:** delete `/var/lib/webosbrew/init.d/webos-govee-sync` and
 `/home/root/webos-govee-sync`, then restart the TV.
@@ -118,6 +122,7 @@ zones light up red, green, blue, yellow, pink, cyan and white. On the TV:
 ```sh
 curl -d off http://127.0.0.1:8094/
 node /home/root/webos-govee-sync/sync.js pattern
+curl -d on http://127.0.0.1:8094/    # afterwards
 ```
 
 ## Switch it from Home Assistant

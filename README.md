@@ -176,6 +176,11 @@ template:
             target: { entity_id: binary_sensor.tv_lights_on }
 ```
 
+## Tests
+
+`node test.js`, on a Linux computer and not on the TV. It uses a fake light and
+TV, so nothing real is switched. GitHub also runs it after every push.
+
 ## Thanks
 
 To [webosbrew](https://www.webosbrew.org/), and the authors of PicCap and

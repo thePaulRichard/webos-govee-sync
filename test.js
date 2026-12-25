@@ -1,0 +1,278 @@
+// Tests: node test.js        (on a Linux computer, not on the TV)
+// Runs a copy of sync.js against a fake light and TV on this computer. Uses the
+// same ports as the real thing: UDP 4002 and 4003, TCP 19400, and TCP 18094.
+'use strict';
+const assert = require('assert');
+const { spawn, spawnSync } = require('child_process');
+const dgram = require('dgram');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+
+const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'webos-govee-sync-'));
+const file = name => path.join(DIR, name);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const source = fs.readFileSync(path.join(__dirname, 'sync.js'), 'utf8');
+const example = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'examples', name), 'utf8'));
+
+async function until(what, check, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) if (await check()) return;
+  throw new Error('waited too long for: ' + what);
+}
+function swap(text, from, to) {
+  assert.strictEqual(text.split(from).length, 2, 'must be there exactly once: ' + from);
+  return text.replace(from, () => to);
+}
+
+// ---------------------------------------------------------------- pictures
+
+// f(x, y) gives [r, g, b].
+function pixels(w, h, f) {
+  const b = Buffer.alloc(w * h * 3);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) b.set(f(x, y), (y * w + x) * 3);
+  return b;
+}
+
+// Zones: 0-1 left (from the bottom), 2-4 top, 5-6 right (from the top), 7-8 bottom.
+const CONFIG = {
+  light: '127.0.0.1', piccap: DIR, control: { port: 18094 },
+  layout: [{ edge: 'left', count: 2, from: 1, to: 0 }, { edge: 'top', count: 3 },
+    { edge: 'right', count: 2 }, { edge: 'bottom', count: 2, from: 1, to: 0 }],
+};
+
+function runTest(config, w = 160, h = 90, f = () => [150, 150, 150]) {
+  fs.writeFileSync(file('sync.js'), source);
+  fs.writeFileSync(file('config.json'), JSON.stringify(config));
+  fs.writeFileSync(file('x.ppm'), Buffer.concat([Buffer.from(`P6 ${w} ${h} 255\n`), pixels(w, h, f)]));
+  return spawnSync(process.execPath, [file('sync.js'), 'test', file('x.ppm')], { encoding: 'utf8' });
+}
+function colours(w, h, f, config = {}) {
+  const p = runTest({ ...CONFIG, ...config }, w, h, f);
+  assert.strictEqual(p.status, 0, p.stderr);
+  return JSON.parse(p.stdout);
+}
+const grey = v => [v, v, v], noise = (x, y) => [x * 31 % 256, y * 17 % 256, (x + y) * 7 % 256];
+const bars = f => (x, y) => y < 12 || y >= 78 ? [0, 0, 0] : f(x, y);
+const allSame = zones => zones.forEach(z => assert.deepStrictEqual(z, zones[0]));
+
+const tests = [];
+const test = (name, run) => tests.push({ name, run });
+
+// ---------------------------------------------------------------- settings
+
+test('the examples are valid, 28 zones each', () => {
+  for (const name of ['around-the-tv.json', 'on-the-table.json']) {
+    const p = runTest(example(name));
+    assert.strictEqual(p.status, 0, name + ': ' + p.stderr);
+    assert.strictEqual(JSON.parse(p.stdout).length, 28);
+  }
+});
+
+const part = more => ({ layout: [{ edge: 'left', count: 2, ...more }] });
+for (const [setting, wrong] of [
+  ['light', { light: 'my-light' }], ['fps', { fps: 0 }], ['fps', { fps: '25' }], ['gamma', { gamma: null }],
+  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['warmth', { warmth: 5 }],
+  ['backend', { backend: 5 }], ['piccap', { piccap: '' }], ['white', { white: [2, 1, 1] }], ['joints', { joints: [99] }],
+  ['control.port', { control: { port: 70000 } }], ['control.allow', { control: { allow: '192.168.1.10' } }],
+  ['control.allow', { control: { allow: ['ha.local'] } }], ['layout', { layout: {} }], ['layout', { layout: [] }],
+  ['edge', { layout: [{ edge: 'middle', count: 2 }] }], ['count', part({ count: 2.5 })], ['from', part({ from: 'a' })],
+  ['depth', part({ depth: 2 })], ['spread', part({ spread: -1 })], ['at', part({ at: [.1, 5] })], ['at', part({ at: 'abc' })],
+]) test('refuses ' + JSON.stringify(wrong), () => {
+  const p = runTest({ ...CONFIG, ...wrong });
+  assert.strictEqual(p.status, 1);
+  assert(/^config\.json: .*\n$/.test(p.stderr) && p.stderr.includes(setting), 'unclear message: ' + p.stderr);
+});
+
+// ----------------------------------------------------------------- colours
+
+test('each zone looks at its own part of the picture', () => {
+  const z = colours(160, 90, x => x < 80 ? [200, 0, 0] : [0, 0, 200]);
+  for (const i of [0, 1]) assert(z[i][0] > 100 && z[i][2] < 60, 'left is red: ' + z[i]);
+  for (const i of [5, 6]) assert(z[i][2] > 100 && z[i][0] < 60, 'right is blue: ' + z[i]);
+});
+test('black bars are ignored', () => {
+  const z = colours(160, 90, bars(() => grey(150)));
+  allSame(z); assert.deepStrictEqual(z, colours(160, 66, () => grey(150)));
+});
+test('a volume bar in the black bars moves nothing', () => {
+  const film = bars((x, y) => [100 + x, 100 + y, 90]);
+  assert.deepStrictEqual(colours(160, 90, (x, y) => y >= 82 && y < 86 && x >= 60 && x < 100 ? grey(255) : film(x, y)), colours(160, 90, film));
+});
+test('odd picture sizes leave no zone black', () => {
+  for (const [w, h] of [[160, 91], [161, 90], [161, 91]]) allSame(colours(w, h, () => grey(150)));
+});
+test('a small vivid spot does not light up a dark zone', () => {
+  const z = colours(160, 90, (x, y) => x < 6 && y > 60 && y < 66 ? [255, 0, 0] : grey(20));
+  assert(Math.max(...z[0]) < 40, 'zone 0: ' + z[0]);
+});
+test('both sides of a joint get the same colour', () => {
+  const z = colours(160, 90, noise, { joints: [3] });
+  assert.deepStrictEqual(z[3], z[4]);
+  const without = colours(160, 90, noise); assert.notDeepStrictEqual(without[3], without[4]);
+});
+test('"warmth" lifts green in brown, "white" scales each colour', () => {
+  const brown = () => [150, 90, 40];
+  assert(colours(160, 90, brown)[0][1] > colours(160, 90, brown, { warmth: 0 })[0][1]);
+  const [r, g, b] = colours(160, 90, () => grey(150), { white: [.5, 1, 0] })[0];
+  assert(Math.abs(r - g / 2) <= 1 && b === 0);
+});
+
+// ------------------------------------------------------- the whole program
+
+// A Hyperion "image" message, as hyperion-webos sends it.
+function message(w, h, f) {
+  const px = pixels(w, h, f), b = Buffer.alloc(100 + px.length);
+  const u16 = (at, ...v) => v.forEach((x, i) => b.writeUInt16LE(x, at + 2 * i));
+  const i32 = (at, ...v) => v.forEach((x, i) => b.writeInt32LE(x, at + 4 * i));
+  i32(0, 20); u16(8, 8, 12, 4, 8); i32(20, 12); b[24] = 2; i32(28, 12); // Request at 20, 2 = image
+  u16(32, 8, 12, 4, 8); i32(40, 8); b[44] = 1; i32(48, 20);              // Image at 40
+  u16(54, 10, 16, 4, 8, 12); i32(68, 14, 20, w, h);                     // RawImage at 68
+  i32(92, px.length); px.copy(b, 96);
+  const size = Buffer.alloc(4); size.writeUInt32BE(b.length, 0);
+  return Buffer.concat([size, b]);
+}
+
+const light = { on: 0, zones: null, socket: null };
+function startLight() {
+  light.socket = dgram.createSocket('udp4');
+  light.socket.on('message', m => {
+    const { cmd, data } = JSON.parse(m).msg;
+    if (cmd === 'turn') light.on = data.value;
+    if (cmd === 'devStatus') light.socket.send(JSON.stringify({ msg: { cmd, data: { onOff: light.on } } }), 4002, '127.0.0.1');
+    if (cmd !== 'razer') return;
+    const b = Buffer.from(data.pt, 'base64');
+    if (b.reduce((x, y) => x ^ y) !== 0) light.zones = 'bad checksum';
+    else if (b[3] === 0xB0) light.zones = Array.from({ length: b[5] }, (_, i) => [...b.slice(6 + 3 * i, 9 + 3 * i)]);
+  });
+  return new Promise((ok, bad) => { light.socket.on('error', bad); light.socket.bind(4003, '127.0.0.1', ok); });
+}
+
+const tv = state => fs.writeFileSync(file('tv'), JSON.stringify({ state }));
+const control = body => new Promise((ok, bad) => {
+  const q = http.request({ port: 18094, host: '127.0.0.1', method: body ? 'POST' : 'GET', agent: false }, a => {
+    let s = ''; a.on('data', d => { s += d; }); a.on('end', () => ok({ code: a.statusCode, ...JSON.parse(s) }));
+  });
+  q.on('error', bad); q.end(body);
+});
+
+let program = null, output = '', camera = null, timer = null;
+function launch() {
+  // "No picture for a minute" is a second here, and the TV is asked more often.
+  let s = swap(source, "'/usr/bin/luna-send'", JSON.stringify(file('luna-send')));
+  s = swap(swap(s, 'lastFrame > 60000', 'lastFrame > 1000'), '}, 2500);', '}, 150);');
+  fs.writeFileSync(file('sync.js'), s);
+  fs.writeFileSync(file('config.json'), JSON.stringify(CONFIG));
+  fs.writeFileSync(file('luna-send'), `#!/bin/sh\ncat '${file('tv')}'\n`, { mode: 0o755 });
+  fs.writeFileSync(file('hyperion-webos'), '#!/bin/sh\nexec sleep 100\n', { mode: 0o755 });
+  // Date.now() is wrong by what the file "jump" says.
+  fs.writeFileSync(file('clock.js'), `const now = Date.now, fs = require('fs');
+    Date.now = () => { try { return now() + Number(fs.readFileSync(${JSON.stringify(file('jump'))}, 'utf8')); } catch (_) { return now(); } };`);
+  const p = spawn(process.execPath, ['-r', file('clock.js'), file('sync.js')]);
+  p.stdout.on('data', d => { output += d; }); p.stderr.on('data', d => { output += d; });
+  return p;
+}
+const ended = p => new Promise(ok => p.exitCode !== null || p.signalCode ? ok(p.exitCode) : p.on('exit', ok));
+async function start(first = 'Active') {
+  output = ''; light.on = 0; light.zones = null; tv(first);
+  try { fs.unlinkSync(file('jump')); } catch (_) {}
+  program = launch();
+  await until('the program to listen', () => output.includes('waiting for the TV'));
+}
+async function play(w, h, f) { // from now on this is the picture
+  if (!camera) {
+    camera = net.connect(19400, '127.0.0.1'); camera.on('error', () => {}); camera.resume();
+    await new Promise(ok => camera.on('connect', ok));
+  }
+  clearInterval(timer); const m = message(w, h, f), send = () => camera.write(m);
+  send(); timer = setInterval(send, 40);
+}
+function cut() { clearInterval(timer); if (camera) camera.destroy(); camera = null; }
+async function finish() {
+  cut(); if (!program) return;
+  const p = program; program = null; p.kill('SIGTERM');
+  const slow = setTimeout(() => p.kill('SIGKILL'), 5000); await ended(p); clearTimeout(slow);
+}
+const showing = v => () => Array.isArray(light.zones) && light.zones.length === 9 && light.zones.every(z => z.every(c => c === v));
+
+test('follows the TV on and off, and the remote control', async () => {
+  await start('Active Standby'); await sleep(500);
+  assert.strictEqual(light.on, 0); assert.strictEqual((await control('on')).code, 409);
+  tv('Active'); await until('light on', () => light.on === 1);
+  await play(160, 90, () => grey(150)); await until('the picture on the light', showing(120));
+  assert.strictEqual((await control('off')).on, false); await until('light off by hand', () => light.on === 0);
+  await sleep(500); assert.strictEqual(light.on, 0, 'must stay off');
+  assert.strictEqual((await control('on')).on, true); await until('light on by hand', () => light.on === 1);
+  assert.strictEqual((await control('nonsense')).code, 400);
+  tv('Active Standby'); await until('light off with the TV', () => light.on === 0);
+  assert.strictEqual((await control('auto off')).auto, false);
+  tv('Active'); await sleep(500); assert.strictEqual(light.on, 0, '"auto off" must keep it off');
+  assert.strictEqual((await control('auto on')).auto, true);
+});
+test('comes back by itself after a time without a picture', async () => {
+  await start(); await until('light on', () => light.on === 1);
+  await until('light off without a picture', () => light.on === 0);
+  await play(160, 90, () => grey(150));
+  await until('light on again', () => light.on === 1); await until('the picture on the light', showing(120));
+});
+test('a clock that jumps does not turn it off', async () => {
+  await start(); await until('light on', () => light.on === 1);
+  fs.writeFileSync(file('jump'), '3600000'); await sleep(500);
+  assert.strictEqual(light.on, 1); assert(!/no picture/.test(output), output);
+});
+test('one odd picture size leaves no zone black afterwards', async () => {
+  await start(); await play(160, 91, () => grey(150)); await until('light on', () => light.on === 1); await sleep(200);
+  await play(160, 90, () => grey(150)); await until('the picture on the light', showing(120));
+});
+test('a dark scene in a film keeps the zones off the black bars', async () => {
+  await start(); await play(160, 90, bars(() => grey(60))); await until('the film on the light', showing(30));
+  await play(160, 90, bars(x => grey(x < 50 ? 60 : 8))); await sleep(700);
+  for (const i of [0, 1]) assert(light.zones[i][0] >= 28, 'zone ' + i + ' was 30, is ' + light.zones[i]);
+});
+test('a second copy says why it stops, and leaves the first alone', async () => {
+  await start(); const second = launch(); assert.strictEqual(await ended(second), 1); await sleep(50);
+  assert(/cannot start, is it running already/.test(output), output);
+  assert.strictEqual((await control()).code, 200);
+});
+test('stops a capture left behind by a killed copy', async () => {
+  // Same command line as the real one, but it is a shell that runs the file "127.0.0.1".
+  fs.writeFileSync(file('127.0.0.1'), 'while :; do sleep 0.2; done\n');
+  const old = spawn('/bin/sh', ['-a', '127.0.0.1'], { argv0: './hyperion-webos', cwd: DIR, stdio: 'ignore' });
+  let gone = false; old.on('exit', () => { gone = true; });
+  try { await sleep(100); await start(); await until('the old capture to stop', () => gone, 4000); } finally { old.kill('SIGKILL'); }
+});
+test('the start-up hook replaces a running copy', async () => {
+  // A stand-in for sync.js that also needs a moment to stop.
+  const said = () => { try { return fs.readFileSync(file('said'), 'utf8'); } catch (_) { return ''; } };
+  fs.writeFileSync(file('sync.js'), `const say = s => require('fs').appendFileSync(${JSON.stringify(file('said'))}, s + ' ');
+    say('start'); setInterval(() => {}, 1000); process.on('SIGTERM', () => setTimeout(() => { say('stop'); process.exit(); }, 500));`);
+  let hook = swap(fs.readFileSync(path.join(__dirname, 'webos-govee-sync'), 'utf8'), '/home/root/webos-govee-sync/sync.js', file('sync.js'));
+  hook = swap(hook, '/tmp/webos-govee-sync.log', file('log')); fs.writeFileSync(file('hook'), hook);
+  const env = { ...process.env, PATH: path.dirname(process.execPath) + ':' + process.env.PATH };
+  const run = () => assert.strictEqual(spawnSync('/bin/sh', [file('hook')], { env }).status, 0);
+  const loops = () => spawnSync('pgrep', ['-f', '^sh -c while :; do node ' + file('sync.js')], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
+  try {
+    run(); await until('the first copy', () => said() === 'start ');
+    run(); await until('the second copy, after the first has stopped', () => said() === 'start stop start ');
+    assert.strictEqual(loops().length, 1);
+  } finally { for (const p of loops()) process.kill(-p, 'SIGKILL'); }
+});
+
+// --------------------------------------------------------------------------
+
+(async () => {
+  let failed = 0;
+  await startLight();
+  for (const { name, run } of tests) {
+    try { await run(); console.log('ok    ' + name); } catch (e) {
+      failed++; console.log('FAIL  ' + name + '\n      ' + e.message.replace(/\n/g, '\n      ') + (program ? '\n      ' + output.trim().replace(/\n/g, '\n      ') : ''));
+    }
+    await finish();
+  }
+  light.socket.close();
+  for (const f of fs.readdirSync(DIR)) fs.unlinkSync(file(f));
+  fs.rmdirSync(DIR);
+  console.log(failed ? `${failed} of ${tests.length} failed` : `all ${tests.length} passed`);
+  process.exit(failed ? 1 : 0);
+})().catch(e => { console.error(e.message); process.exit(1); });

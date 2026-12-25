@@ -182,8 +182,11 @@ async function start(first = 'Active') {
 }
 async function play(w, h, f) { // from now on this is the picture
   if (!camera) {
-    camera = net.connect(19400, '127.0.0.1'); camera.on('error', () => {}); camera.resume();
-    await new Promise(ok => camera.on('connect', ok));
+    // This port opens a moment after the one for the remote control.
+    await until('the picture port', () => new Promise(ok => {
+      const c = net.connect(19400, '127.0.0.1', () => { camera = c; ok(true); });
+      c.on('error', () => ok(false)); c.resume();
+    }));
   }
   clearInterval(timer); const m = message(w, h, f), send = () => camera.write(m);
   send(); timer = setInterval(send, 40);
@@ -265,10 +268,11 @@ test('the start-up hook replaces a running copy', async () => {
   let failed = 0;
   await startLight();
   for (const { name, run } of tests) {
-    try { await run(); console.log('ok    ' + name); } catch (e) {
+    let timeout; const tooLong = new Promise((_, bad) => { timeout = setTimeout(() => bad(new Error('took too long')), 20000); });
+    try { await Promise.race([run(), tooLong]); console.log('ok    ' + name); } catch (e) {
       failed++; console.log('FAIL  ' + name + '\n      ' + e.message.replace(/\n/g, '\n      ') + (program ? '\n      ' + output.trim().replace(/\n/g, '\n      ') : ''));
     }
-    await finish();
+    clearTimeout(timeout); await finish();
   }
   light.socket.close();
   for (const f of fs.readdirSync(DIR)) fs.unlinkSync(file(f));

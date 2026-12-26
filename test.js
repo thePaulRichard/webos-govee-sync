@@ -1,4 +1,5 @@
 // Tests: node test.js        (on a Linux computer, not on the TV)
+//        node test.js light  only the tests with "light" in their name
 // Runs a copy of sync.js against a fake light and TV on this computer. Uses the
 // same ports as the real thing: UDP 4002 and 4003, TCP 19400, and TCP 18094.
 'use strict';
@@ -62,11 +63,11 @@ const test = (name, run) => tests.push({ name, run });
 
 // ---------------------------------------------------------------- settings
 
-test('the examples are valid, 28 zones each', () => {
-  for (const name of ['around-the-tv.json', 'on-the-table.json']) {
+test('the examples are valid, 28 zones for each light', () => {
+  for (const [name, lights] of [['around-the-tv.json', 1], ['on-the-table.json', 1], ['two-lights.json', 2]]) {
     const p = runTest(example(name));
     assert.strictEqual(p.status, 0, name + ': ' + p.stderr);
-    assert.strictEqual(JSON.parse(p.stdout).length, 28);
+    assert.deepStrictEqual(p.stdout.trim().split('\n').map(l => JSON.parse(l).length), Array(lights).fill(28));
   }
 });
 
@@ -100,6 +101,21 @@ test('a volume bar in the black bars moves nothing', () => {
   const film = bars((x, y) => [100 + x, 100 + y, 90]);
   assert.deepStrictEqual(colours(160, 90, (x, y) => y >= 82 && y < 86 && x >= 60 && x < 100 ? grey(255) : film(x, y)), colours(160, 90, film));
 });
+test('a scene that is dark on one side keeps that side dark', () => {
+  for (const from of [48, 70, 90]) {
+    const z = colours(160, 90, bars(x => grey(x >= from ? 150 : 0)));
+    for (const i of [0, 1]) assert(Math.max(...z[i]) < 10, 'left, lit from ' + from + ': ' + z[i]);
+    for (const i of [5, 6]) assert(z[i][0] > 100, 'right, lit from ' + from + ': ' + z[i]);
+  }
+});
+test('very dim beige does not turn red, and dim red stays red', () => {
+  for (let v = 8; v < 40; v += 2) {
+    const [r, g, b] = colours(160, 90, () => [v, v * .8 | 0, v * .65 | 0])[0];
+    assert(r === 0 ? g + b === 0 : g >= 2 && b >= 2, v + ': ' + [r, g, b]);
+  }
+  const [r, g, b] = colours(160, 90, () => [25, 0, 0])[0];
+  assert(r >= 2 && g < 2 && b < 2, 'red: ' + [r, g, b]);
+});
 test('odd picture sizes leave no zone black', () => {
   for (const [w, h] of [[160, 91], [161, 90], [161, 91]]) allSame(colours(w, h, () => grey(150)));
 });
@@ -111,6 +127,22 @@ test('both sides of a joint get the same colour', () => {
   const z = colours(160, 90, noise, { joints: [3] });
   assert.deepStrictEqual(z[3], z[4]);
   const without = colours(160, 90, noise); assert.notDeepStrictEqual(without[3], without[4]);
+});
+test('each of two lights has its own layout, white and joints', () => {
+  const left = { light: '127.0.0.1', layout: [{ edge: 'left', count: 2 }], white: [1, 1, 0] };
+  const right = { light: '127.0.0.2', layout: [{ edge: 'right', count: 3 }] };
+  const two = { piccap: DIR, control: { port: 18094 }, lights: [left, right] };
+  const p = runTest(two, 160, 90, x => x < 80 ? [200, 0, 0] : [0, 0, 200]);
+  assert.strictEqual(p.status, 0, p.stderr);
+  const [a, b] = p.stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.strictEqual(a.length, 2); assert.strictEqual(b.length, 3);
+  for (const z of a) assert(z[0] > 100 && z[2] === 0, 'left is red: ' + z);
+  for (const z of b) assert(z[2] > 100 && z[0] < 60, 'right is blue: ' + z);
+  for (const [wrong, says] of [[{ ...two, lights: [] }, 'lights'], [{ ...two, lights: [left, left] }, 'twice'],
+    [{ ...two, light: '127.0.0.1' }, 'inside'], [{ ...two, lights: [left, { ...right, light: 'x' }] }, 'light'],
+    [{ ...two, lights: [left, { ...right, joints: [2] }] }, 'joints']]) {
+    const q = runTest(wrong); assert.strictEqual(q.status, 1); assert(q.stderr.includes(says), q.stderr);
+  }
 });
 test('"warmth" lifts green in brown, "white" scales each colour', () => {
   const brown = () => [150, 90, 40];
@@ -134,8 +166,9 @@ function message(w, h, f) {
   return Buffer.concat([size, b]);
 }
 
-const light = { on: 0, zones: null, socket: null };
-function startLight() {
+const light = { address: '127.0.0.1', on: 0, zones: null, socket: null };
+const light2 = { address: '127.0.0.2', on: 0, zones: null, socket: null };
+function startLight(light) {
   light.socket = dgram.createSocket('udp4');
   light.socket.on('message', m => {
     const { cmd, data } = JSON.parse(m).msg;
@@ -146,7 +179,7 @@ function startLight() {
     if (b.reduce((x, y) => x ^ y) !== 0) light.zones = 'bad checksum';
     else if (b[3] === 0xB0) light.zones = Array.from({ length: b[5] }, (_, i) => [...b.slice(6 + 3 * i, 9 + 3 * i)]);
   });
-  return new Promise((ok, bad) => { light.socket.on('error', bad); light.socket.bind(4003, '127.0.0.1', ok); });
+  return new Promise((ok, bad) => { light.socket.on('error', bad); light.socket.bind(4003, light.address, ok); });
 }
 
 const tv = state => fs.writeFileSync(file('tv'), JSON.stringify({ state }));
@@ -158,12 +191,12 @@ const control = body => new Promise((ok, bad) => {
 });
 
 let program = null, output = '', camera = null, timer = null;
-function launch() {
+function launch(config) {
   // "No picture for a minute" is a second here, and the TV is asked more often.
   let s = swap(source, "'/usr/bin/luna-send'", JSON.stringify(file('luna-send')));
   s = swap(swap(s, 'lastFrame > 60000', 'lastFrame > 1000'), '}, 2500);', '}, 150);');
   fs.writeFileSync(file('sync.js'), s);
-  fs.writeFileSync(file('config.json'), JSON.stringify(CONFIG));
+  fs.writeFileSync(file('config.json'), JSON.stringify(config));
   fs.writeFileSync(file('luna-send'), `#!/bin/sh\ncat '${file('tv')}'\n`, { mode: 0o755 });
   fs.writeFileSync(file('hyperion-webos'), '#!/bin/sh\nexec sleep 100\n', { mode: 0o755 });
   // Date.now() is wrong by what the file "jump" says.
@@ -174,10 +207,10 @@ function launch() {
   return p;
 }
 const ended = p => new Promise(ok => p.exitCode !== null || p.signalCode ? ok(p.exitCode) : p.on('exit', ok));
-async function start(first = 'Active') {
-  output = ''; light.on = 0; light.zones = null; tv(first);
+async function start(first = 'Active', config = CONFIG) {
+  output = ''; for (const l of [light, light2]) { l.on = 0; l.zones = null; } tv(first);
   try { fs.unlinkSync(file('jump')); } catch (_) {}
-  program = launch();
+  program = launch(config);
   await until('the program to listen', () => output.includes('waiting for the TV'));
 }
 async function play(w, h, f) { // from now on this is the picture
@@ -213,6 +246,18 @@ test('follows the TV on and off, and the remote control', async () => {
   tv('Active'); await sleep(500); assert.strictEqual(light.on, 0, '"auto off" must keep it off');
   assert.strictEqual((await control('auto on')).auto, true);
 });
+test('drives two lights, also when one of them is unplugged', async () => {
+  const layout = CONFIG.layout, two = lights => ({ piccap: DIR, control: CONFIG.control, lights });
+  await start('Active', two([{ light: '127.0.0.1', layout }, { light: '127.0.0.2', layout: [{ edge: 'top', count: 5 }] }]));
+  await play(160, 90, () => grey(150));
+  await until('both lights on', () => light.on === 1 && light2.on === 1);
+  await until('the picture on both', () => showing(120)() && Array.isArray(light2.zones) && light2.zones.length === 5 && light2.zones.every(z => z[0] === 120));
+  await until('both confirmed', () => /127\.0\.0\.1 confirmed on/.test(output) && /127\.0\.0\.2 confirmed on/.test(output));
+  await control('off'); await until('both lights off', () => light.on === 0 && light2.on === 0);
+  await finish();
+  await start('Active', two([{ light: '127.0.0.3', layout }, { light: '127.0.0.1', layout }]));
+  await play(160, 90, () => grey(150)); await until('the picture on the one that is left', showing(120));
+});
 test('comes back by itself after a time without a picture', async () => {
   await start(); await until('light on', () => light.on === 1);
   await until('light off without a picture', () => light.on === 0);
@@ -234,7 +279,7 @@ test('a dark scene in a film keeps the zones off the black bars', async () => {
   for (const i of [0, 1]) assert(light.zones[i][0] >= 28, 'zone ' + i + ' was 30, is ' + light.zones[i]);
 });
 test('a second copy says why it stops, and leaves the first alone', async () => {
-  await start(); const second = launch(); assert.strictEqual(await ended(second), 1); await sleep(50);
+  await start(); const second = launch(CONFIG); assert.strictEqual(await ended(second), 1); await sleep(50);
   assert(/cannot start, is it running already/.test(output), output);
   assert.strictEqual((await control()).code, 200);
 });
@@ -266,17 +311,19 @@ test('the start-up hook replaces a running copy', async () => {
 
 (async () => {
   let failed = 0;
-  await startLight();
-  for (const { name, run } of tests) {
+  await startLight(light); await startLight(light2);
+  const part = process.argv[2] ? new RegExp(process.argv[2]) : /./;
+  const chosen = tests.filter(t => part.test(t.name));
+  for (const { name, run } of chosen) {
     let timeout; const tooLong = new Promise((_, bad) => { timeout = setTimeout(() => bad(new Error('took too long')), 20000); });
     try { await Promise.race([run(), tooLong]); console.log('ok    ' + name); } catch (e) {
       failed++; console.log('FAIL  ' + name + '\n      ' + e.message.replace(/\n/g, '\n      ') + (program ? '\n      ' + output.trim().replace(/\n/g, '\n      ') : ''));
     }
     clearTimeout(timeout); await finish();
   }
-  light.socket.close();
+  light.socket.close(); light2.socket.close();
   for (const f of fs.readdirSync(DIR)) fs.unlinkSync(file(f));
   fs.rmdirSync(DIR);
-  console.log(failed ? `${failed} of ${tests.length} failed` : `all ${tests.length} passed`);
+  console.log(failed ? `${failed} of ${chosen.length} failed` : `all ${chosen.length} passed`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e.message); process.exit(1); });

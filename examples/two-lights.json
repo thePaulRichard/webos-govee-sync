@@ -1,0 +1,18 @@
+{
+  "lights": [
+    {
+      "light": "192.168.1.50",
+      "layout": [
+        { "edge": "left", "count": 14, "from": 1, "to": 0 },
+        { "edge": "top", "count": 14, "from": 0, "to": 0.5 }
+      ]
+    },
+    {
+      "light": "192.168.1.51",
+      "layout": [
+        { "edge": "right", "count": 14, "from": 1, "to": 0 },
+        { "edge": "top", "count": 14, "from": 1, "to": 0.5 }
+      ]
+    }
+  ]
+}

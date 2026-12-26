@@ -86,8 +86,9 @@ picture.
 
 | Setting | Default | |
 |---|---|---|
-| `light` | | IPv4 address of the light (required) |
-| `layout` | | which zone looks at which part of the picture (required) |
+| `light` | | IPv4 address of the light (required, or `lights`) |
+| `layout` | | which zone looks at which part of the picture (required, or `lights`) |
+| `lights` | | for more than one light, see [Two lights](#two-lights) |
 | `saturation` | 1.2 | more = stronger colours |
 | `gamma` | 1.5 | more = darker dark scenes; also pushes gold towards red |
 | `brightness` | 1.05 | |
@@ -131,6 +132,14 @@ curl -d off http://127.0.0.1:8094/
 node /home/root/webos-govee-sync/sync.js pattern
 curl -d on http://127.0.0.1:8094/    # afterwards
 ```
+
+### Two lights
+
+Put them in a list, `lights`, each with its own `light` and `layout`, and if
+needed its own `white` and `joints`. See
+[examples/two-lights.json](examples/two-lights.json): one light goes up the left
+side and half of the top, the other does the same on the right. The test pattern
+then shows on both.
 
 ## Switch it from Home Assistant
 

@@ -35,18 +35,27 @@ function number(name, v, lo, hi) {
 function loadConfig() {
   const c = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')) };
   c.control = { ...DEFAULTS.control, ...c.control };
-  if (!net.isIPv4(c.light || '')) throw new Error('"light" must be the IPv4 address of the light');
   number('saturation', c.saturation, 0, 10); number('gamma', c.gamma, .1, 10);
   number('brightness', c.brightness, 0, 10); number('warmth', c.warmth, 0, 4); number('fps', c.fps, 1, 60);
   for (const k of ['backend', 'piccap']) if (!c[k] || typeof c[k] !== 'string') throw new Error('"' + k + '" must be text');
   number('control.port', c.control.port, 1, 65535);
   if (!Array.isArray(c.control.allow) || !c.control.allow.every(a => typeof a === 'string' && net.isIPv4(a))) throw new Error('"control.allow" must be a list of IPv4 addresses, like ["192.168.1.10"]');
-  c.areas = areas(c.layout);
-  // The packet's length byte allows 84 zones at most.
-  if (!c.areas.length || c.areas.length > 84) throw new Error('"layout" must have 1 to 84 zones, has ' + c.areas.length);
-  if (!Array.isArray(c.white) || c.white.length !== 3 || !c.white.every(v => v >= 0 && v <= 1)) throw new Error('"white" must be three numbers from 0 to 1');
-  if (!Array.isArray(c.joints) || !c.joints.every(k => Number.isInteger(k) && k >= 0 && k < c.areas.length - 1)) throw new Error('"joints" must be zone numbers, from 0 to ' + (c.areas.length - 2));
+  // One light: "light", "layout"... at the top level. More: a list, "lights".
+  if (c.lights !== undefined && (!Array.isArray(c.lights) || !c.lights.length)) throw new Error('"lights" must be a list of lights');
+  if (c.lights && (c.light !== undefined || c.layout !== undefined)) throw new Error('with "lights", put "light" and "layout" inside it');
+  c.lights = (c.lights || [{ light: c.light, layout: c.layout }]).map(l => oneLight({ white: c.white, joints: c.joints, ...l }));
+  if (new Set(c.lights.map(l => l.address)).size < c.lights.length) throw new Error('"lights" has the same "light" twice');
   return c;
+}
+
+function oneLight({ light, layout, white, joints }) {
+  if (typeof light !== 'string' || !net.isIPv4(light)) throw new Error('"light" must be the IPv4 address of the light');
+  const zones = areas(layout);
+  // The packet's length byte allows 84 zones at most.
+  if (!zones.length || zones.length > 84) throw new Error('"layout" must have 1 to 84 zones, has ' + zones.length);
+  if (!Array.isArray(white) || white.length !== 3 || !white.every(v => v >= 0 && v <= 1)) throw new Error('"white" must be three numbers from 0 to 1');
+  if (!Array.isArray(joints) || !joints.every(k => Number.isInteger(k) && k >= 0 && k < zones.length - 1)) throw new Error('"joints" must be zone numbers, from 0 to ' + (zones.length - 2));
+  return { address: light, areas: zones, white, joints, until: 0 };
 }
 
 // The part of the picture each zone looks at, as fractions: [x0, x1, y0, y1].
@@ -76,7 +85,7 @@ function areas(layout) {
 
 let cfg;
 try { cfg = loadConfig(); } catch (e) { console.error('config.json:', e.message); process.exit(1); }
-const ZONES = cfg.areas.length;
+const LIGHTS = cfg.lights;
 
 // ----------------------------------------------------------------- colours
 
@@ -98,11 +107,12 @@ function crop(px, o, w, h) {
   };
   // The picture is always centred. If little is lit beyond the larger black
   // border, mirrored to the other side, that is a volume bar or a banner: ignore it.
+  // Otherwise the scene itself is dark on one side: the smaller border is the real one.
   const centre = ({ first, end }, counts, size, other) => {
-    const border = Math.max(first, size - end); let lit = 0;
-    if (first < 0 || size - 2 * border < size * .4) return [first, end];
+    const border = Math.max(first, size - end), least = Math.min(first, size - end); let lit = 0;
+    if (size - 2 * border < size * .4) return [least, size - least];
     for (let i = 0; i < size; i += 2) if (i < border || i >= size - border) lit += counts[i];
-    return lit < border * other / 4 * .35 ? [border, size - border] : [first, end];
+    return lit < border * other / 4 * .35 ? [border, size - border] : [least, size - least];
   };
   const x = span(cols, w, h), y = span(rows, h, w);
   if (x.enough && y.enough) lastCrop = { w, h, box: [...centre(x, cols, w, h), ...centre(y, rows, h, w)] };
@@ -110,12 +120,12 @@ function crop(px, o, w, h) {
   return lastCrop && lastCrop.w === w && lastCrop.h === h ? lastCrop.box : [0, w, 0, h];
 }
 
-// Average colour (0-1) of each zone's area. Colourful pixels count more for the
+// Average colour (0-1) of each zone's area, a list per light. Colourful pixels count more for the
 // colour, but not for the brightness: a small red tag on a black jacket must
 // not light up a whole zone.
 function zoneColours(px, o, w, h) {
   const [x0, x1, y0, y1] = crop(px, o, w, h), W = x1 - x0, H = y1 - y0;
-  return blend(cfg.areas.map(([xa, xb, ya, yb]) => {
+  return LIGHTS.map(light => blend(light.areas.map(([xa, xb, ya, yb]) => {
     let R = 0, G = 0, B = 0, T = 0, r0 = 0, g0 = 0, b0 = 0, n = 0;
     const xEnd = x0 + (xb * W | 0), yEnd = y0 + (yb * H | 0);
     for (let y = y0 + (ya * H | 0); y < yEnd; y += 2) {
@@ -131,14 +141,14 @@ function zoneColours(px, o, w, h) {
     T = (T || 1) * 255 / (dim || 1);
     const rgb = [R / T, G / T, B / T], grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
     return rgb.map(v => clip(grey + (v - grey) * cfg.saturation, 0, 1));
-  }));
+  }), light.joints));
 }
 
 // Mix each zone with its neighbours, so one can't stand out as a hard block.
-function blend(zones) {
+function blend(zones, joints) {
   const mix = zones.map((c, i) => c.map((v, j) => v / 2 + ((zones[i - 1] || c)[j] + (zones[i + 1] || c)[j]) / 4));
   // No light passes a joint: same colour on both sides of it, then fade away.
-  for (const k of cfg.joints) {
+  for (const k of joints) {
     const m = mix[k].map((v, j) => (v + mix[k + 1][j]) / 2);
     mix[k] = m; mix[k + 1] = m;
     for (const i of [k - 1, k + 2]) if (mix[i]) mix[i] = mix[i].map((v, j) => (v + m[j]) / 2);
@@ -149,42 +159,49 @@ function blend(zones) {
 // Brown, beige and skin look red on the light: lift green between red and yellow.
 function warm([r, g, b]) {
   if (r > g && g > b) { const w = (g - b) / (r - b); g += (r - g) * w * (1 - w) * cfg.warmth; }
-  return [r | 0, g | 0, b | 0];
+  return [r, g, b];
 }
-const toLed = zones => zones.map(c => warm(c.map(v => clip(Math.pow(v, cfg.gamma) * 255 * cfg.brightness, 0, 255))).map((v, i) => Math.round(v * cfg.white[i])));
+// The light shows a 2 but not a 1, so very dim beige (2, 1, 1) would look red.
+// Colours that matter in the mix (30% of the strongest) get at least a 2.
+function visible(rgb) {
+  const most = Math.max(...rgb);
+  return most < 1.5 ? [0, 0, 0] : rgb.map(v => v >= most * .3 ? Math.max(2, v) : v);
+}
+const toLed = (zones, white) => zones.map(c => visible(warm(c.map(v => clip(Math.pow(v, cfg.gamma) * 255 * cfg.brightness, 0, 255)))
+  .map((v, i) => (v | 0) < 8 ? v * white[i] : (v | 0) * white[i])).map(Math.round));
 
 if (process.argv[2] === 'test') {
   const b = fs.readFileSync(process.argv[3]);
   const m = /^P6\s(\d+)\s(\d+)\s255\s/.exec(b.slice(0, 40).toString('latin1'));
   if (!m) { console.error('not a P6 .ppm picture'); process.exit(1); }
-  console.log(JSON.stringify(toLed(zoneColours(b, m[0].length, +m[1], +m[2]))));
+  // One line per light.
+  zoneColours(b, m[0].length, +m[1], +m[2]).forEach((zones, i) => console.log(JSON.stringify(toLed(zones, LIGHTS[i].white))));
   process.exit();
 }
 
-// --------------------------------------------------------------- the light
+// -------------------------------------------------------------- the lights
 // Govee's LAN API (UDP 4003), plus its undocumented "razer" command, which
 // sets the colour of every zone at once.
 
 const udp = dgram.createSocket('udp4');
 udp.on('error', () => {});
-const send = (cmd, data) => udp.send(JSON.stringify({ msg: { cmd, data } }), 4003, cfg.light, () => {});
-function razer(op, payload) {
+const send = (light, cmd, data) => udp.send(JSON.stringify({ msg: { cmd, data } }), 4003, light.address, () => {});
+function razer(light, op, payload) {
   const b = [0xBB, 0, payload.length, op, ...payload];
   b.push(b.reduce((x, y) => x ^ y));
-  send('razer', { pt: Buffer.from(b).toString('base64') });
+  send(light, 'razer', { pt: Buffer.from(b).toString('base64') });
 }
-const syncMode = v => razer(0xB1, [v ? 1 : 0]);
-const setZones = colours => razer(0xB0, [0, colours.length, ...colours.flat()]);
-const black = () => setZones(Array(ZONES).fill([0, 0, 0]));
+const syncMode = (light, v) => razer(light, 0xB1, [v ? 1 : 0]);
+const setZones = (light, colours) => razer(light, 0xB0, [0, colours.length, ...colours.flat()]);
+const black = light => setZones(light, light.areas.map(() => [0, 0, 0]));
 
 if (process.argv[2] === 'pattern') {
   // Blocks of 4 zones: red green blue yellow pink cyan white, then again.
   const C = [[90, 0, 0], [0, 90, 0], [0, 0, 110], [90, 60, 0], [90, 0, 80], [0, 80, 90], [70, 70, 70]];
-  const zones = Array.from({ length: ZONES }, (_, i) => C[(i >> 2) % C.length]);
   console.log('Test pattern for 10 minutes, Ctrl+C stops it. Zone 0 is the first red one.');
-  send('turn', { value: 1 });
-  const t = setInterval(() => { syncMode(true); setZones(zones); }, 400);
-  const done = () => { clearInterval(t); black(); send('turn', { value: 0 }); setTimeout(() => { syncMode(false); setTimeout(() => process.exit(), 200); }, 500); };
+  for (const l of LIGHTS) send(l, 'turn', { value: 1 });
+  const t = setInterval(() => { for (const l of LIGHTS) { syncMode(l, true); setZones(l, l.areas.map((_, i) => C[(i >> 2) % C.length])); } }, 400);
+  const done = () => { clearInterval(t); for (const l of LIGHTS) { black(l); send(l, 'turn', { value: 0 }); } setTimeout(() => { for (const l of LIGHTS) syncMode(l, false); setTimeout(() => process.exit(), 200); }, 500); };
   process.on('SIGINT', done); process.on('SIGTERM', done); setTimeout(done, 600000);
 } else {
   run();
@@ -196,38 +213,41 @@ function run() {
 
   // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
   // light confirms it, for 30 s at most. After that its app may overrule us.
-  let want = 0, until = 0;
-  const turn = v => { want = v; until = clock() + 30000; send('turn', { value: v }); };
+  let want = 0;
+  const turn = v => { want = v; for (const l of LIGHTS) { l.until = clock() + 30000; send(l, 'turn', { value: v }); } };
   const replies = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   replies.on('error', e => log('port 4002:', e.message));
   replies.on('message', (m, from) => {
-    if (from.address !== cfg.light || !until) return;
+    const light = LIGHTS.find(l => l.address === from.address);
+    if (!light || !light.until) return;
     let msg; try { msg = JSON.parse(m).msg; } catch (_) { return; }
     if (!msg || msg.cmd !== 'devStatus' || !msg.data) return;
-    if (msg.data.onOff !== want) { send('turn', { value: want }); lastSync = -Infinity; return; }
-    until = 0; log('light confirmed', want ? 'on' : 'off');
+    if (msg.data.onOff !== want) { send(light, 'turn', { value: want }); lastSync = -Infinity; return; }
+    light.until = 0; log('light', light.address, 'confirmed', want ? 'on' : 'off');
     // Leaving sync mode while still lit would flash white.
-    if (!want) setTimeout(() => { if (!want) syncMode(false); }, 500);
+    if (!want) setTimeout(() => { if (!want) syncMode(light, false); }, 500);
   });
   replies.bind(4002);
   setInterval(() => {
-    if (until && clock() > until) { until = 0; log('light never confirmed', want ? 'on' : 'off'); }
-    if (until) send('devStatus', {});
+    for (const l of LIGHTS) {
+      if (l.until && clock() > l.until) { l.until = 0; log('light', l.address, 'never confirmed', want ? 'on' : 'off'); }
+      if (l.until) send(l, 'devStatus', {});
+    }
   }, 700);
 
-  function show(zones) {
+  function show(lights) {
     if (!on) return;
     const now = clock(); lastFrame = now; frames++;
     if (waiting) { waiting = false; smooth = null; lastSync = -Infinity; log('picture is back'); turn(1); }
-    // Until the light confirms that it is on, it may have missed this.
-    if (now - lastSync > (until ? 100 : 10000)) { syncMode(true); lastSync = now; }
+    // Until a light confirms that it is on, it may have missed this.
+    if (now - lastSync > (LIGHTS.some(l => l.until) ? 100 : 10000)) { for (const l of LIGHTS) syncMode(l, true); lastSync = now; }
     // Small changes are smoothed, big ones (a cut) go through at once.
-    smooth = !smooth ? zones : smooth.map((c, i) => {
-      const d = c.map((v, k) => zones[i][k] - v);
+    smooth = !smooth ? lights : smooth.map((zones, n) => zones.map((c, i) => {
+      const d = c.map((v, k) => lights[n][i][k] - v);
       const a = Math.min(.9, .35 + 4 * Math.max(...d.map(Math.abs)));
       return c.map((v, k) => v + d[k] * a);
-    });
-    setZones(toLed(smooth));
+    }));
+    LIGHTS.forEach((l, n) => setZones(l, toLed(smooth[n], l.white)));
   }
 
   function startCapture() {
@@ -263,7 +283,7 @@ function run() {
     // The light comes on in its own white: hold it dark until the first picture.
     const t0 = clock(), hold = setInterval(() => {
       if (!on || smooth || clock() - t0 > 6000) return clearInterval(hold);
-      syncMode(true); black();
+      for (const l of LIGHTS) { syncMode(l, true); black(l); }
     }, 60);
   }
 
@@ -271,7 +291,7 @@ function run() {
     if (!on) return;
     on = false; log('off:', why);
     if (capture) { const p = capture; p.kill('SIGINT'); setTimeout(() => p.kill('SIGKILL'), 2000); }
-    black(); turn(0);
+    LIGHTS.forEach(black); turn(0);
   }
 
   // ------------------------------------------------------- follow the TV
@@ -285,7 +305,7 @@ function run() {
   const auto = () => !fs.existsSync(NO_AUTO);
   let tvWasOn = false;
   setInterval(() => {
-    if (on && !waiting && clock() - lastFrame > 60000) { waiting = true; log('no picture for a minute, light off until there is one'); black(); turn(0); }
+    if (on && !waiting && clock() - lastFrame > 60000) { waiting = true; log('no picture for a minute, light off until there is one'); LIGHTS.forEach(black); turn(0); }
     tvState((s, off) => {
       if (!s) return; // no answer: change nothing
       if (!off && !tvWasOn && auto()) start();

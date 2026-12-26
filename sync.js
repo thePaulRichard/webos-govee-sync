@@ -20,7 +20,7 @@ const clock = () => process.uptime() * 1000;
 // ---------------------------------------------------------------- settings
 
 const DEFAULTS = {
-  saturation: 1.2, gamma: 1.5, brightness: 1.05, dim_green: 0, white: [1, 1, 1], joints: [], ends_meet: false,
+  saturation: 1.2, gamma: 1.5, brightness: 1.05, dim_green: 0, dim_blue: 0, calm: 0, white: [1, 1, 1], joints: [], ends_meet: false,
   fps: 25, backend: 'libvtcapture',
   piccap: '/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service',
   control: { port: 8094, allow: [] },
@@ -36,7 +36,7 @@ function loadConfig() {
   const c = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')) };
   c.control = { ...DEFAULTS.control, ...c.control };
   number('saturation', c.saturation, 0, 10); number('gamma', c.gamma, .1, 10);
-  number('brightness', c.brightness, 0, 10); number('dim_green', c.dim_green, 0, 1); number('fps', c.fps, 1, 60);
+  number('brightness', c.brightness, 0, 10); number('dim_green', c.dim_green, 0, 1); number('dim_blue', c.dim_blue, 0, 1); number('calm', c.calm, 0, 1); number('fps', c.fps, 1, 60);
   for (const k of ['backend', 'piccap']) if (!c[k] || typeof c[k] !== 'string') throw new Error('"' + k + '" must be text');
   number('control.port', c.control.port, 1, 65535);
   if (!Array.isArray(c.control.allow) || !c.control.allow.every(a => typeof a === 'string' && net.isIPv4(a))) throw new Error('"control.allow" must be a list of IPv4 addresses, like ["192.168.1.10"]');
@@ -87,6 +87,9 @@ function areas(layout) {
 let cfg;
 try { cfg = loadConfig(); } catch (e) { console.error('config.json:', e.message); process.exit(1); }
 const LIGHTS = cfg.lights;
+// Action mode: half as calm, and fades three times as fast on top of that.
+let action = false, calmness = cfg.calm;
+const setAction = v => { action = v; calmness = v ? cfg.calm / 2 : cfg.calm; };
 
 // ----------------------------------------------------------------- colours
 
@@ -169,15 +172,35 @@ function meet(lights) {
   return lights;
 }
 
+// "calm": every zone moves up to halfway to the average of them all, one that is
+// still brighter than usual (a window in a dark room) is held back, and
+// neighbours are mixed until no small part stands out.
+function calmer(lights, all, usual, calm) {
+  if (!calm) return lights;
+  const average = [0, 1, 2].map(k => all.reduce((sum, c) => sum + c[k], 0) / all.length);
+  lights = lights.map(zones => zones.map(c => {
+    const mix = c.map((v, k) => v + (average[k] - v) * .5 * calm);
+    const most = Math.max(...mix), to = most > usual ? usual + (most - usual) * (1 - calm) : most;
+    return mix.map(v => most ? v / most * to : 0);
+  }));
+  for (let i = Math.round(10 * calm); i > 0; i--) lights = meet(lights.map((zones, n) => blend(zones, LIGHTS[n].joints)));
+  return lights;
+}
+
 // "gamma" makes dark scenes darker. Red, green and blue are dimmed together:
 // one by one, orange and brown would turn red. The light does its own gamma.
-function dimmed(rgb) {
-  const most = Math.max(...rgb), to = clip(Math.pow(most, cfg.gamma) * 255 * cfg.brightness, 0, 255);
+// "calm" makes bright scenes up to 40% dimmer and dark ones less dark, except
+// during a flash (1 = just now).
+function dimmed(rgb, flash = 0) {
+  const most = Math.max(...rgb), calm = calmness * (1 - flash);
+  const to = clip(Math.pow(most, Math.max(.1, cfg.gamma - .4 * calm)) * 255 * cfg.brightness * (1 - .4 * calm), 0, 255);
   return rgb.map(v => most ? v / most * to : 0);
 }
-// Some lights lose green when they are dim: up to "dim_green" more of it.
+// Some lights turn purple when they are dim: up to "dim_green" more green and
+// "dim_blue" less blue.
 function greener([r, g, b]) {
-  return [r, Math.min(255, g * (1 + cfg.dim_green * clip((165 - Math.max(r, g, b)) / 130, 0, 1))), b];
+  const dim = clip((165 - Math.max(r, g, b)) / 130, 0, 1);
+  return [r, Math.min(255, g * (1 + cfg.dim_green * dim)), b * (1 - cfg.dim_blue * dim)];
 }
 // The light shows a 2 but not a 1, so very dim beige (2, 1, 1) would look red.
 // Colours that matter in the mix (30% of the strongest) get at least a 2.
@@ -185,7 +208,7 @@ function visible(rgb) {
   const most = Math.max(...rgb);
   return most < 1.5 ? [0, 0, 0] : rgb.map(v => v >= most * .3 ? Math.max(2, v) : v);
 }
-const toLed = (zones, white) => zones.map(c => visible(greener(dimmed(c)
+const toLed = (zones, white, flash) => zones.map(c => visible(greener(dimmed(c, flash)
   .map((v, i) => (v < 8 ? v : v | 0) * white[i]))).map(Math.round));
 
 if (process.argv[2] === 'test') {
@@ -226,7 +249,7 @@ if (process.argv[2] === 'pattern') {
 }
 
 function run() {
-  let closing = false, on = false, smooth = null, capture = null, lastFrame = 0, lastSync = -Infinity, frames = 0, fps = 0;
+  let closing = false, on = false, smooth = null, flash = 0, recent = 0, capture = null, lastFrame = 0, lastSync = -Infinity, frames = 0, fps = 0;
   let waiting = false; // on, but no picture for a minute: light off until there is one
 
   // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
@@ -259,13 +282,21 @@ function run() {
     if (waiting) { waiting = false; smooth = null; lastSync = -Infinity; log('picture is back'); turn(1); }
     // Until a light confirms that it is on, it may have missed this.
     if (now - lastSync > (LIGHTS.some(l => l.until) ? 100 : 10000)) { for (const l of LIGHTS) syncMode(l, true); lastSync = now; }
-    // Small changes are smoothed, big ones (a cut) go through at once.
-    smooth = !smooth ? lights : smooth.map((zones, n) => zones.map((c, i) => {
-      const d = c.map((v, k) => lights[n][i][k] - v);
-      const a = Math.min(.9, .35 + 4 * Math.max(...d.map(Math.abs)));
+    // How bright the whole picture is. Suddenly very bright: a flash or an explosion.
+    // "calm" leaves that alone (1), and comes back in half a second (to 0).
+    const all = lights.flat(), usual = all.reduce((sum, c) => sum + Math.max(...c), 0) / all.length;
+    if (!smooth) { flash = 0; recent = usual; }
+    flash = usual > .65 && usual - recent > .4 ? 1 : flash * .85;
+    recent = recent * .7 + usual * .3;
+    const calm = calmness * (1 - flash), goal = calmer(lights, all, usual, calm);
+    // Small changes are smoothed, big ones (a cut) go through at once, or fade in
+    // up to 3 seconds with "calm".
+    const slowest = calmness && flash < 1 ? 1 / (cfg.fps * (action ? 1 : 3) * calmness) + flash * .3 : 1;
+    smooth = !smooth ? goal : smooth.map((zones, n) => zones.map((c, i) => {
+      const d = c.map((v, k) => goal[n][i][k] - v), a = Math.min(.9, .35 + 4 * Math.max(...d.map(Math.abs)), slowest);
       return c.map((v, k) => v + d[k] * a);
     }));
-    LIGHTS.forEach((l, n) => setZones(l, toLed(smooth[n], l.white)));
+    LIGHTS.forEach((l, n) => setZones(l, toLed(smooth[n], l.white, flash)));
   }
 
   function startCapture() {
@@ -328,6 +359,7 @@ function run() {
       if (!s) return; // no answer: change nothing
       if (!off && !tvWasOn && auto()) start();
       if (off && on) stop('TV ' + s);
+      if (off) setAction(false); // action mode is for one evening
       if (off === tvWasOn) log('TV', s);
       tvWasOn = !off;
     });
@@ -344,7 +376,7 @@ function run() {
     if (!allowed.includes(q.socket.remoteAddress)) return q.socket.destroy();
     const reply = (code = 200) => {
       a.writeHead(code, { 'Content-Type': 'application/json' });
-      a.end(JSON.stringify({ on, auto: auto(), fps }) + '\n');
+      a.end(JSON.stringify({ on, auto: auto(), action, fps }) + '\n');
     };
     if (q.method !== 'POST') return reply();
     let body = '';
@@ -353,6 +385,7 @@ function run() {
       if (body === 'off') { stop('by hand'); return reply(); }
       if (body === 'on' && closing) return reply(503);
       if (body === 'on') return tvState((s, off) => { if (off) return reply(409); start(); reply(); });
+      if (body === 'action on' || body === 'action off') { setAction(body === 'action on'); log(body); return reply(); }
       if (body !== 'auto on' && body !== 'auto off') return reply(400);
       try {
         if (body === 'auto off') fs.writeFileSync(NO_AUTO, ''); else if (!auto()) fs.unlinkSync(NO_AUTO);

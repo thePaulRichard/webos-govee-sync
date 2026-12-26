@@ -5,7 +5,9 @@ the TV itself: no PC, no server, no HDMI box, no cloud.
 
 ![Two lights around a TV flash with the lightning in a film, then turn blue with the storm](demo.gif)
 
-<sub>On the TV: [Hero](https://studio.blender.org/projects/hero/), (CC) Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Filmed with a phone, cropped and shortened.</sub>
+![The same lights change from teal to blue to purple and pink with the film](demo-colours.gif)
+
+<sub>On the TV: [Hero](https://studio.blender.org/projects/hero/) and [Coffee Run](https://studio.blender.org/projects/coffee-run/), (CC) Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Filmed with a phone, cropped and shortened.</sub>
 
 ```
 picture -> PicCap's hyperion-webos -> sync.js -> your light (local network)

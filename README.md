@@ -3,6 +3,10 @@
 Makes a Govee light follow the picture on a **rooted LG webOS TV**. It runs on
 the TV itself: no PC, no server, no HDMI box, no cloud.
 
+![Two lights around a TV flash with the lightning in a film, then turn blue with the storm](demo.gif)
+
+<sub>On the TV: [Hero](https://studio.blender.org/projects/hero/), (CC) Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Filmed with a phone, cropped and shortened.</sub>
+
 ```
 picture -> PicCap's hyperion-webos -> sync.js -> your light (local network)
            '------------ on the TV -----------'
@@ -18,7 +22,7 @@ picture -> PicCap's hyperion-webos -> sync.js -> your light (local network)
 | | |
 |---|---|
 | TV | LG 50UR81006LJ |
-| Light | Govee Glide H6062 (28 zones) |
+| Light | Govee Glide H6062 (28 zones), one or two of them |
 | Picture from | an Apple TV over HDMI (Netflix, YouTube, Jellyfin), HDR10 included |
 
 That is one TV and one light. Not tested: the TV's **own** apps (protected
@@ -90,11 +94,12 @@ picture.
 | `layout` | | which zone looks at which part of the picture (required, or `lights`) |
 | `lights` | | for more than one light, see [Two lights](#two-lights) |
 | `saturation` | 1.2 | more = stronger colours |
-| `gamma` | 1.5 | more = darker dark scenes; also pushes gold towards red |
+| `gamma` | 1.5 | more = darker dark scenes |
 | `brightness` | 1.05 | |
-| `warmth` | 2.6 | keeps brown and gold from looking red; 0 = off, 4 at most |
+| `dim_green` | 0 | up to this much more green in dim colours, 0 to 1. My light looks pink when dim: 0.15 fixed that |
 | `white` | [1, 1, 1] | red, green and blue of white, 0 to 1. My light's white looked bluish next to the TV: [0.96, 1, 0.9] fixed that |
 | `joints` | [] | zones after which a new section of the light starts, see below |
+| `ends_meet` | false | two lights that touch with their last zones: true gives both ends the same colour |
 | `fps` | 25 | |
 | `backend` | `libvtcapture` | hyperion-webos video backend; other TVs may need another |
 | `piccap` | PicCap's folder | where `hyperion-webos` is |

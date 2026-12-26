@@ -20,7 +20,7 @@ const clock = () => process.uptime() * 1000;
 // ---------------------------------------------------------------- settings
 
 const DEFAULTS = {
-  saturation: 1.2, gamma: 1.5, brightness: 1.05, warmth: 2.6, white: [1, 1, 1], joints: [],
+  saturation: 1.2, gamma: 1.5, brightness: 1.05, dim_green: 0, white: [1, 1, 1], joints: [], ends_meet: false,
   fps: 25, backend: 'libvtcapture',
   piccap: '/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service',
   control: { port: 8094, allow: [] },
@@ -36,7 +36,7 @@ function loadConfig() {
   const c = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')) };
   c.control = { ...DEFAULTS.control, ...c.control };
   number('saturation', c.saturation, 0, 10); number('gamma', c.gamma, .1, 10);
-  number('brightness', c.brightness, 0, 10); number('warmth', c.warmth, 0, 4); number('fps', c.fps, 1, 60);
+  number('brightness', c.brightness, 0, 10); number('dim_green', c.dim_green, 0, 1); number('fps', c.fps, 1, 60);
   for (const k of ['backend', 'piccap']) if (!c[k] || typeof c[k] !== 'string') throw new Error('"' + k + '" must be text');
   number('control.port', c.control.port, 1, 65535);
   if (!Array.isArray(c.control.allow) || !c.control.allow.every(a => typeof a === 'string' && net.isIPv4(a))) throw new Error('"control.allow" must be a list of IPv4 addresses, like ["192.168.1.10"]');
@@ -45,6 +45,7 @@ function loadConfig() {
   if (c.lights && (c.light !== undefined || c.layout !== undefined)) throw new Error('with "lights", put "light" and "layout" inside it');
   c.lights = (c.lights || [{ light: c.light, layout: c.layout }]).map(l => oneLight({ white: c.white, joints: c.joints, ...l }));
   if (new Set(c.lights.map(l => l.address)).size < c.lights.length) throw new Error('"lights" has the same "light" twice');
+  if (typeof c.ends_meet !== 'boolean' || (c.ends_meet && c.lights.length !== 2)) throw new Error('"ends_meet" must be true or false, and needs two "lights"');
   return c;
 }
 
@@ -125,7 +126,7 @@ function crop(px, o, w, h) {
 // not light up a whole zone.
 function zoneColours(px, o, w, h) {
   const [x0, x1, y0, y1] = crop(px, o, w, h), W = x1 - x0, H = y1 - y0;
-  return LIGHTS.map(light => blend(light.areas.map(([xa, xb, ya, yb]) => {
+  return meet(LIGHTS.map(light => blend(light.areas.map(([xa, xb, ya, yb]) => {
     let R = 0, G = 0, B = 0, T = 0, r0 = 0, g0 = 0, b0 = 0, n = 0;
     const xEnd = x0 + (xb * W | 0), yEnd = y0 + (yb * H | 0);
     for (let y = y0 + (ya * H | 0); y < yEnd; y += 2) {
@@ -141,7 +142,7 @@ function zoneColours(px, o, w, h) {
     T = (T || 1) * 255 / (dim || 1);
     const rgb = [R / T, G / T, B / T], grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
     return rgb.map(v => clip(grey + (v - grey) * cfg.saturation, 0, 1));
-  }), light.joints));
+  }), light.joints)));
 }
 
 // Mix each zone with its neighbours, so one can't stand out as a hard block.
@@ -156,10 +157,27 @@ function blend(zones, joints) {
   return mix;
 }
 
-// Brown, beige and skin look red on the light: lift green between red and yellow.
-function warm([r, g, b]) {
-  if (r > g && g > b) { const w = (g - b) / (r - b); g += (r - g) * w * (1 - w) * cfg.warmth; }
-  return [r, g, b];
+// Two lights that touch with their last zones: a joint like the ones above.
+function meet(lights) {
+  if (!cfg.ends_meet) return lights;
+  const [a, b] = lights, m = a[a.length - 1].map((v, j) => (v + b[b.length - 1][j]) / 2);
+  for (const zones of lights) {
+    const n = zones.length;
+    zones[n - 1] = m;
+    if (n > 1) zones[n - 2] = zones[n - 2].map((v, j) => (v + m[j]) / 2);
+  }
+  return lights;
+}
+
+// "gamma" makes dark scenes darker. Red, green and blue are dimmed together:
+// one by one, orange and brown would turn red. The light does its own gamma.
+function dimmed(rgb) {
+  const most = Math.max(...rgb), to = clip(Math.pow(most, cfg.gamma) * 255 * cfg.brightness, 0, 255);
+  return rgb.map(v => most ? v / most * to : 0);
+}
+// Some lights lose green when they are dim: up to "dim_green" more of it.
+function greener([r, g, b]) {
+  return [r, Math.min(255, g * (1 + cfg.dim_green * clip((165 - Math.max(r, g, b)) / 130, 0, 1))), b];
 }
 // The light shows a 2 but not a 1, so very dim beige (2, 1, 1) would look red.
 // Colours that matter in the mix (30% of the strongest) get at least a 2.
@@ -167,8 +185,8 @@ function visible(rgb) {
   const most = Math.max(...rgb);
   return most < 1.5 ? [0, 0, 0] : rgb.map(v => v >= most * .3 ? Math.max(2, v) : v);
 }
-const toLed = (zones, white) => zones.map(c => visible(warm(c.map(v => clip(Math.pow(v, cfg.gamma) * 255 * cfg.brightness, 0, 255)))
-  .map((v, i) => (v | 0) < 8 ? v * white[i] : (v | 0) * white[i])).map(Math.round));
+const toLed = (zones, white) => zones.map(c => visible(greener(dimmed(c)
+  .map((v, i) => (v < 8 ? v : v | 0) * white[i]))).map(Math.round));
 
 if (process.argv[2] === 'test') {
   const b = fs.readFileSync(process.argv[3]);

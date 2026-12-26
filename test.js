@@ -74,7 +74,7 @@ test('the examples are valid, 28 zones for each light', () => {
 const part = more => ({ layout: [{ edge: 'left', count: 2, ...more }] });
 for (const [setting, wrong] of [
   ['light', { light: 'my-light' }], ['fps', { fps: 0 }], ['fps', { fps: '25' }], ['gamma', { gamma: null }],
-  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['warmth', { warmth: 5 }],
+  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['dim_green', { dim_green: 5 }],
   ['backend', { backend: 5 }], ['piccap', { piccap: '' }], ['white', { white: [2, 1, 1] }], ['joints', { joints: [99] }],
   ['control.port', { control: { port: 70000 } }], ['control.allow', { control: { allow: '192.168.1.10' } }],
   ['control.allow', { control: { allow: ['ha.local'] } }], ['layout', { layout: {} }], ['layout', { layout: [] }],
@@ -144,11 +144,28 @@ test('each of two lights has its own layout, white and joints', () => {
     const q = runTest(wrong); assert.strictEqual(q.status, 1); assert(q.stderr.includes(says), q.stderr);
   }
 });
-test('"warmth" lifts green in brown, "white" scales each colour', () => {
-  const brown = () => [150, 90, 40];
-  assert(colours(160, 90, brown)[0][1] > colours(160, 90, brown, { warmth: 0 })[0][1]);
+test('two lights that meet have the same colour there', () => {
+  const lights = [{ light: '127.0.0.1', layout: [{ edge: 'top', count: 5, from: 0, to: .7 }] },
+    { light: '127.0.0.2', layout: [{ edge: 'top', count: 4, from: 1, to: .7 }] }];
+  const last = ends_meet => {
+    const p = runTest({ piccap: DIR, control: { port: 18094 }, lights, ends_meet }, 160, 90, x => x < 112 ? [200, 0, 0] : [0, 0, 200]);
+    assert.strictEqual(p.status, 0, p.stderr); return p.stdout.trim().split('\n').map(l => JSON.parse(l).pop());
+  };
+  const [a, b] = last(true); assert.deepStrictEqual(a, b);
+  const [c, d] = last(false); assert.notDeepStrictEqual(c, d);
+  const p = runTest({ ...CONFIG, ends_meet: true }); assert.strictEqual(p.status, 1); assert(p.stderr.includes('ends_meet'), p.stderr);
+});
+test('orange, skin and brown keep their colour, bright or dim', () => {
+  for (const [r, g, b] of [[255, 128, 0], [235, 190, 165], [140, 90, 65], [110, 65, 30]]) {
+    const z = colours(160, 90, () => [r, g, b], { saturation: 1 })[0];
+    assert(Math.abs(z[1] / z[0] - g / r) < .03 && Math.abs(z[2] / z[0] - b / r) < .03, [r, g, b] + ' became ' + z);
+  }
+});
+test('"white" scales each colour, "dim_green" adds green only when dim', () => {
   const [r, g, b] = colours(160, 90, () => grey(150), { white: [.5, 1, 0] })[0];
   assert(Math.abs(r - g / 2) <= 1 && b === 0);
+  const green = v => { const z = colours(160, 90, () => grey(v), { dim_green: .15 })[0]; return z[1] / z[0]; };
+  assert(green(60) > 1.1 && green(250) === 1);
 });
 
 // ------------------------------------------------------- the whole program

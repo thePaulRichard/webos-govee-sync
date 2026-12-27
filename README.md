@@ -17,6 +17,8 @@ picture -> PicCap's hyperion-webos -> sync.js -> your light (local network)
 - Starts and stops with the TV
 - 25 updates a second, each zone of the light with its own colour
 - Ignores the black bars in films
+- Keeps very dim colours clean: these lights can't mix them, so dark blue turned
+  pink and dark brown orange. Now a dark scene gets one soft colour, warm or cold
 - One small Node.js file, using the Node.js that is already on the TV
 
 ## Tested with
@@ -100,7 +102,7 @@ picture.
 | `brightness` | 1.05 | |
 | `dim_green` | 0 | up to this much more green in dim colours, 0 to 1. My light looks pink when dim: 0.15 fixed that |
 | `dim_blue` | 0 | up to this much less blue in dim colours, 0 to 1. Try 0.1 to 0.3 if dark brown looks purple; too much makes other colours look strange |
-| `calm` | 0 | 0 to 1, for normal TV: more = softer. Colours differ less, a bright window stands out less, scenes fade into each other (up to 3 seconds), bright is less bright and dark less dark. When the whole picture suddenly gets very bright (lightning, an explosion), it still comes at once, at full brightness. I use 0.7 |
+| `calm` | 0 | 0 to 1, for normal TV: more = softer. Neighbouring zones are mixed into a few soft areas, and colours start and stop softly, like a weight on a spring (an idea from [HyperHDR](https://github.com/awawa-dev/HyperHDR)). When the whole picture suddenly gets very bright (lightning, an explosion), it still comes at once. I use 0.7 |
 | `white` | [1, 1, 1] | red, green and blue of white, 0 to 1. My light's white looked bluish next to the TV: [0.96, 1, 0.9] fixed that |
 | `joints` | [] | zones after which a new section of the light starts, see below |
 | `ends_meet` | false | two lights that touch with their last zones: true gives both ends the same colour |
@@ -160,7 +162,7 @@ password, so only list addresses you trust. Then `POST` one of these to
 |---|---|
 | `on` / `off` | now; `off` lasts until the TV is next turned on |
 | `auto on` / `auto off` | whether the lights start with the TV |
-| `action on` / `action off` | for an action film, with `calm`: half as calm and about 6 times faster, until the TV is turned off |
+| `action on` / `action off` | for an action film or a concert: as if `calm` were 0, so faster and with more detail, until the TV is turned off |
 
 `GET` answers `{"on":true,"auto":true,"action":false,"fps":25}`.
 

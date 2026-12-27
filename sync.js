@@ -87,14 +87,14 @@ function areas(layout) {
 let cfg;
 try { cfg = loadConfig(); } catch (e) { console.error('config.json:', e.message); process.exit(1); }
 const LIGHTS = cfg.lights;
-// Action mode: half as calm, and fades three times as fast on top of that.
+// Action mode: not calm at all, until the TV is off.
 let action = false, calmness = cfg.calm;
-const setAction = v => { action = v; calmness = v ? cfg.calm / 2 : cfg.calm; };
+const setAction = v => { action = v; calmness = v ? 0 : cfg.calm; };
 
 // ----------------------------------------------------------------- colours
 
 // The picture without its black bars: [x0, x1, y0, y1] in pixels.
-let lastCrop = null;
+let lastCrop = null, newCrop = '', newFor = 0;
 function crop(px, o, w, h) {
   const rows = new Uint16Array(h), cols = new Uint16Array(w);
   for (let y = 0; y < h; y += 2) {
@@ -119,7 +119,14 @@ function crop(px, o, w, h) {
     return lit < border * other / 4 * .35 ? [border, size - border] : [least, size - least];
   };
   const x = span(cols, w, h), y = span(rows, h, w);
-  if (x.enough && y.enough) lastCrop = { w, h, box: [...centre(x, cols, w, h), ...centre(y, rows, h, w)] };
+  if (x.enough && y.enough) {
+    // In dark scenes the borders seem to move all the time: wait until they stay for a second.
+    const box = [...centre(x, cols, w, h), ...centre(y, rows, h, w)], same = String(box) === newCrop;
+    newCrop = String(box); newFor = same ? newFor + 1 : 0;
+    // Films have bars above and below, or at the sides. On all sides: a dark menu.
+    if (box[0] > w * .04 && box[2] > h * .04 && lastCrop && lastCrop.w === w && lastCrop.h === h) newFor = 0;
+    if (!lastCrop || lastCrop.w !== w || lastCrop.h !== h || newFor >= cfg.fps) lastCrop = { w, h, box };
+  }
   // Mostly black: a dark scene says nothing about black bars, so keep what we had.
   return lastCrop && lastCrop.w === w && lastCrop.h === h ? lastCrop.box : [0, w, 0, h];
 }
@@ -172,28 +179,10 @@ function meet(lights) {
   return lights;
 }
 
-// "calm": every zone moves up to halfway to the average of them all, one that is
-// still brighter than usual (a window in a dark room) is held back, and
-// neighbours are mixed until no small part stands out.
-function calmer(lights, all, usual, calm) {
-  if (!calm) return lights;
-  const average = [0, 1, 2].map(k => all.reduce((sum, c) => sum + c[k], 0) / all.length);
-  lights = lights.map(zones => zones.map(c => {
-    const mix = c.map((v, k) => v + (average[k] - v) * .5 * calm);
-    const most = Math.max(...mix), to = most > usual ? usual + (most - usual) * (1 - calm) : most;
-    return mix.map(v => most ? v / most * to : 0);
-  }));
-  for (let i = Math.round(10 * calm); i > 0; i--) lights = meet(lights.map((zones, n) => blend(zones, LIGHTS[n].joints)));
-  return lights;
-}
-
 // "gamma" makes dark scenes darker. Red, green and blue are dimmed together:
 // one by one, orange and brown would turn red. The light does its own gamma.
-// "calm" makes bright scenes up to 40% dimmer and dark ones less dark, except
-// during a flash (1 = just now).
-function dimmed(rgb, flash = 0) {
-  const most = Math.max(...rgb), calm = calmness * (1 - flash);
-  const to = clip(Math.pow(most, Math.max(.1, cfg.gamma - .4 * calm)) * 255 * cfg.brightness * (1 - .4 * calm), 0, 255);
+function dimmed(rgb) {
+  const most = Math.max(...rgb), to = clip(Math.pow(most, cfg.gamma) * 255 * cfg.brightness, 0, 255);
   return rgb.map(v => most ? v / most * to : 0);
 }
 // Some lights turn purple when they are dim: up to "dim_green" more green and
@@ -204,12 +193,39 @@ function greener([r, g, b]) {
 }
 // The light shows a 2 but not a 1, so very dim beige (2, 1, 1) would look red.
 // Colours that matter in the mix (30% of the strongest) get at least a 2.
-function visible(rgb) {
-  const most = Math.max(...rgb);
-  return most < 1.5 ? [0, 0, 0] : rgb.map(v => v >= most * .3 ? Math.max(2, v) : v);
+// Below about 12 there are too few steps for a colour: a dark blue (2, 1, 4) looks
+// pink and a dark brown (4, 2, 1) orange. So the dimmer, the closer to one colour.
+// White (2, 2, 2) is really blue there, blue can't be dimmer. That suits a cold
+// scene. In a warm one it is red or amber, without blue. This is decided for the
+// whole scene: zone by zone it would make blocks.
+let warm = false, amber = 0, scene = null;
+function look(all) {
+  const now = [0, 1, 2].map(k => all.reduce((sum, c) => sum + c[k], 0) / all.length);
+  if (Math.max(...now) < .01) return; // black: as it was
+  scene = scene ? scene.map((v, k) => v + (now[k] - v) * Math.min(1, 4 / cfg.fps)) : now;
+  const [r, g, b] = scene;
+  if (warm ? b > r * .93 : b < r * .8) warm = !warm; // grey is not warm
+  amber = Math.min(.7, g / Math.max(r, .001));
 }
-const toLed = (zones, white, flash) => zones.map(c => visible(greener(dimmed(c, flash)
-  .map((v, i) => (v < 8 ? v : v | 0) * white[i]))).map(Math.round));
+function visible(rgb) {
+  const most = Math.max(...rgb), colour = clip((most - 3) / 9, 0, 1);
+  if (most < 1.5) return [0, 0, 0];
+  const grey = (rgb[0] + rgb[1] + rgb[2]) / 3, one = warm ? [most, most * amber, 0] : [grey, grey, grey];
+  const mix = rgb.map((v, k) => one[k] + (v - one[k]) * (warm && k === 2 ? clip((most - 7) / 7, 0, 1) : colour));
+  // As much green as red looks olive when it is dim.
+  if (warm && mix[1] >= mix[0] * .3) {
+    mix[1] = Math.max(2, mix[1]);
+    mix[0] += Math.max(0, mix[1] * 1.4 - mix[0]) * (1 - colour);
+  }
+  const top = Math.max(...mix);
+  return mix.map(v => v >= top * .3 ? Math.max(2, v) : v);
+}
+const exact = (c, white) => visible(greener(dimmed(c).map((v, i) => (v < 8 || calmness ? v : v | 0) * white[i])));
+const toLed = (zones, white) => zones.map(c => exact(c, white).map(Math.round));
+// The same, but a value only changes when it is clearly another one: no going
+// back and forth between 20 and 21.
+const steady = (zones, white, old) => zones.map((c, i) => exact(c, white)
+  .map((v, k) => old && v >= 1 && old[i][k] !== 1 && Math.abs(v - old[i][k]) < .8 ? old[i][k] : Math.round(v)));
 
 if (process.argv[2] === 'test') {
   const b = fs.readFileSync(process.argv[3]);
@@ -249,7 +265,7 @@ if (process.argv[2] === 'pattern') {
 }
 
 function run() {
-  let closing = false, on = false, smooth = null, flash = 0, recent = 0, capture = null, lastFrame = 0, lastSync = -Infinity, frames = 0, fps = 0;
+  let closing = false, on = false, smooth = null, flash = 0, recent = 0, sent = [], speed = null, capture = null, lastFrame = 0, lastSync = -Infinity, frames = 0, fps = 0;
   let waiting = false; // on, but no picture for a minute: light off until there is one
 
   // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
@@ -285,18 +301,32 @@ function run() {
     // How bright the whole picture is. Suddenly very bright: a flash or an explosion.
     // "calm" leaves that alone (1), and comes back in half a second (to 0).
     const all = lights.flat(), usual = all.reduce((sum, c) => sum + Math.max(...c), 0) / all.length;
-    if (!smooth) { flash = 0; recent = usual; }
+    if (!smooth) { flash = 0; recent = usual; scene = null; }
+    look(all);
     flash = usual > .65 && usual - recent > .4 ? 1 : flash * .85;
     recent = recent * .7 + usual * .3;
-    const calm = calmness * (1 - flash), goal = calmer(lights, all, usual, calm);
-    // Small changes are smoothed, big ones (a cut) go through at once, or fade in
-    // up to 3 seconds with "calm".
-    const slowest = calmness && flash < 1 ? 1 / (cfg.fps * (action ? 1 : 3) * calmness) + flash * .3 : 1;
-    smooth = !smooth ? goal : smooth.map((zones, n) => zones.map((c, i) => {
-      const d = c.map((v, k) => goal[n][i][k] - v), a = Math.min(.9, .35 + 4 * Math.max(...d.map(Math.abs)), slowest);
-      return c.map((v, k) => v + d[k] * a);
-    }));
-    LIGHTS.forEach((l, n) => setZones(l, toLed(smooth[n], l.white, flash)));
+    if (!calmness) {
+      speed = null;
+      // Small changes are smoothed, big ones (a cut) go through at once.
+      smooth = !smooth ? lights : smooth.map((zones, n) => zones.map((c, i) => {
+        const d = c.map((v, k) => lights[n][i][k] - v), a = Math.min(.9, .35 + 4 * Math.max(...d.map(Math.abs)));
+        return c.map((v, k) => v + d[k] * a);
+      }));
+    } else {
+      // "calm" mixes neighbours, a few soft areas instead of many small ones, and
+      // moves every colour like a weight on a spring, as HyperHDR does: it starts
+      // and stops softly, but is not slow. A flash does not wait for the spring.
+      for (let i = Math.round(9 * calmness); i > 0; i--) lights = meet(lights.map((zones, n) => blend(zones, LIGHTS[n].joints)));
+      if (!smooth || !speed || flash === 1) { smooth = lights; speed = lights.map(zones => zones.map(() => [0, 0, 0])); }
+      const dt = 1 / cfg.fps / 4, pull = Math.min(6 / calmness, .5 / dt);
+      smooth = smooth.map((zones, n) => zones.map((c, i) => c.map((v, k) => {
+        let s = speed[n][i][k];
+        for (let q = 0; q < 4; q++) { s += (pull * pull * (lights[n][i][k] - v) - 2 * pull * s) * dt; v += s * dt; }
+        speed[n][i][k] = s; return v;
+      })));
+    }
+    sent = LIGHTS.map((l, n) => calmness ? steady(smooth[n], l.white, sent[n]) : toLed(smooth[n], l.white));
+    LIGHTS.forEach((l, n) => setZones(l, sent[n]));
   }
 
   function startCapture() {

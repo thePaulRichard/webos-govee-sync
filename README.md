@@ -103,6 +103,7 @@ picture.
 | `dim_green` | 0 | up to this much more green in dim colours, 0 to 1. My light looks pink when dim: 0.15 fixed that |
 | `dim_blue` | 0 | up to this much less blue in dim colours, 0 to 1. Try 0.1 to 0.3 if dark brown looks purple; too much makes other colours look strange |
 | `calm` | 0 | 0 to 1, for normal TV: more = softer. Neighbouring zones are mixed into a few soft areas, and colours start and stop softly, like a weight on a spring (an idea from [HyperHDR](https://github.com/awawa-dev/HyperHDR)). When the whole picture suddenly gets very bright (lightning, an explosion), it still comes at once. I use 0.7 |
+| `tv_brightness` | 0.5 | how bright [TV mode](#tv-mode) gets, 0 to 1. Less = harder to notice |
 | `white` | [1, 1, 1] | red, green and blue of white, 0 to 1. My light's white looked bluish next to the TV: [0.96, 1, 0.9] fixed that |
 | `joints` | [] | zones after which a new section of the light starts, see below |
 | `ends_meet` | false | two lights that touch with their last zones: true gives both ends the same colour |
@@ -152,6 +153,20 @@ needed its own `white` and `joints`. See
 side and half of the top, the other does the same on the right. The test pattern
 then shows on both.
 
+## TV mode
+
+For every day, when the lights should not be noticed: dark almost all the time. A
+flash or an explosion lights them at once, and a scene much brighter than the ones
+before gives a soft glow that slowly goes away. Turn it on from the TV, or
+[from Home Assistant](#switch-it-from-home-assistant):
+
+```sh
+curl -d 'tv on' http://127.0.0.1:8094/    # or 'tv off'
+```
+
+It stays on until you turn it off, also after a restart. Still too bright, or too
+faint? Change `tv_brightness`.
+
 ## Switch it from Home Assistant
 
 Let its address in with `"control": { "allow": ["192.168.1.10"] }`. There is no
@@ -162,9 +177,15 @@ password, so only list addresses you trust. Then `POST` one of these to
 |---|---|
 | `on` / `off` | now; `off` lasts until the TV is next turned on |
 | `auto on` / `auto off` | whether the lights start with the TV |
-| `action on` / `action off` | for an action film or a concert: as if `calm` were 0, so faster and with more detail, until the TV is turned off |
+| `tv on` / `tv off` | [TV mode](#tv-mode): dark, except for flashes and bright moments. Stays as it is until you change it |
+| `action on` / `action off` | for an action film or a concert: as if `calm` were 0 (and without TV mode), so faster and with more detail, until the TV is turned off |
 
-`GET` answers `{"on":true,"auto":true,"action":false,"fps":25}`.
+`GET /picture` answers with numbers about the picture on the TV now, to tune the
+settings with: how bright the `edges` and the `whole` picture are, how much of it is
+very `bright` or `dark` (all 0 to 1), its average `colour`, and the first zone of
+the `lights` (0 to 255).
+
+`GET /` answers `{"on":true,"auto":true,"tv":false,"action":false,"fps":25}`.
 
 ```yaml
 rest_command:

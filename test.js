@@ -74,7 +74,7 @@ test('the examples are valid, 28 zones for each light', () => {
 const part = more => ({ layout: [{ edge: 'left', count: 2, ...more }] });
 for (const [setting, wrong] of [
   ['light', { light: 'my-light' }], ['fps', { fps: 0 }], ['fps', { fps: '25' }], ['gamma', { gamma: null }],
-  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['dim_green', { dim_green: 5 }], ['dim_blue', { dim_blue: 2 }], ['calm', { calm: 2 }],
+  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['dim_green', { dim_green: 5 }], ['dim_blue', { dim_blue: 2 }], ['calm', { calm: 2 }], ['tv_brightness', { tv_brightness: 2 }],
   ['backend', { backend: 5 }], ['piccap', { piccap: '' }], ['white', { white: [2, 1, 1] }], ['joints', { joints: [99] }],
   ['control.port', { control: { port: 70000 } }], ['control.allow', { control: { allow: '192.168.1.10' } }],
   ['control.allow', { control: { allow: ['ha.local'] } }], ['layout', { layout: {} }], ['layout', { layout: [] }],
@@ -326,6 +326,68 @@ test('action mode: faster, until the TV is off', async () => {
   assert.strictEqual((await control('action off')).action, false);
   await control('action on'); tv('Active Standby'); await until('light off', () => light.on === 0); await sleep(300);
   assert.strictEqual((await control()).action, false);
+});
+const tvLevel = () => light.zones[0][0], CALM = { ...CONFIG, calm: .7 };
+const settle = async f => { // play this until the light has not changed for a while
+  await play(160, 90, f); await until('a picture', () => Array.isArray(light.zones)); await sleep(300);
+  let last = '', since = Date.now();
+  await until('the light to settle', () => { const now = JSON.stringify(light.zones); if (now !== last) { last = now; since = Date.now(); } return Date.now() - since > 700; });
+  return light.zones[0];
+};
+const noTvMode = () => { try { fs.unlinkSync(file('tv-mode')); } catch (_) {} };
+test('TV mode: dark in a normal scene, also after a restart', async () => {
+  try {
+    await start('Active', CALM); await settle(() => grey(100)); assert(tvLevel() > 40);
+    assert.strictEqual((await control()).tv, false); assert.strictEqual((await control('tv on')).tv, true); await until('dark', allOff, 6000);
+    await finish(); await start('Active', CALM); assert.strictEqual((await control()).tv, true, 'after a restart');
+    await play(160, 90, () => grey(100)); await sleep(1500); assert(allOff(), 'still dark: ' + tvLevel());
+    assert.strictEqual((await control('tv off')).tv, false); assert(!fs.existsSync(file('tv-mode'))); await until('light', () => tvLevel() > 40, 4000);
+  } finally { noTvMode(); }
+});
+const tvStart = () => { fs.writeFileSync(file('tv-mode'), ''); return start('Active', CALM); };
+const allOff = () => light.zones.every(z => Math.max(...z) === 0);
+test('TV mode: a flash comes at once and fades, and action mode goes first', async () => {
+  try {
+    await tvStart(); await play(160, 90, () => grey(40)); await sleep(1500); assert(allOff());
+    await play(160, 90, () => grey(255)); await until('the flash', () => tvLevel() > 60, 400);
+    await play(160, 90, () => grey(40)); await until('dark again', allOff, 6000);
+    assert.strictEqual((await control('action on')).tv, true); await play(160, 90, () => grey(200)); await until('action mode', () => tvLevel() > 140, 1500);
+    await control('action off'); await play(160, 90, () => grey(40)); await until('back to TV mode', allOff, 6000);
+  } finally { noTvMode(); }
+});
+test('TV mode: strobe lights give one flash, not many', async () => {
+  try {
+    await tvStart(); await play(160, 90, () => grey(20)); await sleep(1000); let ups = 0, last = 0, up = false;
+    const watch = setInterval(() => { const v = tvLevel(); if (v > last + 3 && !up) { ups++; up = true; } else if (v < last - 3) up = false; last = v; }, 10);
+    try { for (let i = 0; i < 8; i++) { await play(160, 90, () => grey(i % 2 ? 20 : 255)); await sleep(150); } } finally { clearInterval(watch); }
+    assert.strictEqual(ups, 1, 'flashes: ' + ups);
+  } finally { noTvMode(); }
+});
+test('TV mode: a bright scene glows with its own colours, then slowly goes dark', async () => {
+  try {
+    await tvStart(); await play(160, 90, () => grey(60)); await sleep(1000);
+    await play(160, 90, x => x < 80 ? [165, 60, 60] : [60, 60, 165]); await sleep(4000);
+    const [left, right] = [light.zones[0], light.zones[5]];
+    assert(left[0] > 15 && left[0] > left[2] && right[2] > right[0], 'glows: ' + left + ' / ' + right);
+    await until('dimmer, used to it', () => tvLevel() < left[0] / 2, 12000);
+  } finally { noTvMode(); }
+});
+test('"/picture" tells how bright the picture is, without its black bars', async () => {
+  const get = () => new Promise((ok, bad) => http.get({ port: 18094, host: '127.0.0.1', path: '/picture', agent: false }, a => {
+    let s = ''; a.on('data', d => { s += d; }); a.on('end', () => ok(JSON.parse(s)));
+  }).on('error', bad));
+  await start(); assert.deepStrictEqual(await get(), {}, 'no picture yet');
+  await play(160, 90, bars(x => x < 80 ? [255, 0, 0] : [0, 0, 0])); await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 60);
+  const p = await get(), near = (v, to) => Math.abs(v - to) < .03;
+  assert(near(p.whole, .5) && near(p.bright, .5) && near(p.dark, .5) && near(p.colour[0] / 255, .5) && p.colour[2] === 0, JSON.stringify(p));
+  assert(p.edges > .3 && p.edges < .7 && p.lights[0] > 60, JSON.stringify(p));
+  await control('off'); assert.deepStrictEqual(await get(), {}, 'off');
+});
+test('TV mode: an ordinary cut to a lighter scene does nothing', async () => {
+  try {
+    await tvStart(); await play(160, 90, () => grey(50)); await sleep(1000);
+    await play(160, 90, () => grey(125)); for (let i = 0; i < 40; i++) { await sleep(50); assert(allOff(), 'dark: ' + tvLevel()); }
+  } finally { noTvMode(); }
 });
 test('"calm" mixes neighbours, but each side keeps its colour, and goes dark with the picture', async () => {
   const still = async calm => { // half red, half blue, when it has settled; as many zones as a real light

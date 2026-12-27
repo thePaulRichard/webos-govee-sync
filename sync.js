@@ -20,7 +20,7 @@ const clock = () => process.uptime() * 1000;
 // ---------------------------------------------------------------- settings
 
 const DEFAULTS = {
-  saturation: 1.2, gamma: 1.5, brightness: 1.05, dim_green: 0, dim_blue: 0, calm: 0, white: [1, 1, 1], joints: [], ends_meet: false,
+  saturation: 1.2, gamma: 1.5, brightness: 1.05, dim_green: 0, dim_blue: 0, calm: 0, tv_brightness: .5, white: [1, 1, 1], joints: [], ends_meet: false,
   fps: 25, backend: 'libvtcapture',
   piccap: '/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service',
   control: { port: 8094, allow: [] },
@@ -36,7 +36,7 @@ function loadConfig() {
   const c = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')) };
   c.control = { ...DEFAULTS.control, ...c.control };
   number('saturation', c.saturation, 0, 10); number('gamma', c.gamma, .1, 10);
-  number('brightness', c.brightness, 0, 10); number('dim_green', c.dim_green, 0, 1); number('dim_blue', c.dim_blue, 0, 1); number('calm', c.calm, 0, 1); number('fps', c.fps, 1, 60);
+  number('brightness', c.brightness, 0, 10); number('dim_green', c.dim_green, 0, 1); number('dim_blue', c.dim_blue, 0, 1); number('calm', c.calm, 0, 1); number('tv_brightness', c.tv_brightness, 0, 1); number('fps', c.fps, 1, 60);
   for (const k of ['backend', 'piccap']) if (!c[k] || typeof c[k] !== 'string') throw new Error('"' + k + '" must be text');
   number('control.port', c.control.port, 1, 65535);
   if (!Array.isArray(c.control.allow) || !c.control.allow.every(a => typeof a === 'string' && net.isIPv4(a))) throw new Error('"control.allow" must be a list of IPv4 addresses, like ["192.168.1.10"]');
@@ -87,9 +87,46 @@ function areas(layout) {
 let cfg;
 try { cfg = loadConfig(); } catch (e) { console.error('config.json:', e.message); process.exit(1); }
 const LIGHTS = cfg.lights;
-// Action mode: not calm at all, until the TV is off.
-let action = false, calmness = cfg.calm;
-const setAction = v => { action = v; calmness = v ? 0 : cfg.calm; };
+// TV mode: dark, except for flashes and bright moments. Stays on while this file exists.
+// Action mode: not calm at all, until the TV is off. Goes before TV mode.
+const TV_MODE = path.join(__dirname, 'tv-mode');
+let tvMode = fs.existsSync(TV_MODE), action = false, calmness, background;
+function setModes(tv, act) {
+  tvMode = tv; action = act;
+  background = tv && !act; calmness = act ? 0 : tv ? 1 : cfg.calm;
+}
+setModes(tvMode, false);
+// How much light TV mode gives, 0 to 1. A picture that is suddenly much brighter: all,
+// at once, gone in two seconds. A scene brighter than the last 20 seconds: a soft
+// glow, until the eyes are used to it. Everything else: dark. In half an hour of
+// normal TV that was one flash in 5 minutes, and some light 7% of the time.
+// At most one flash in 3 seconds: strobe lights must not make the room flicker.
+let before = null, justNow = 0, burst = 0, rest = 0;
+function moment(whole) {
+  if (before === null) before = justNow = whole;
+  const hit = !rest && whole > .55 && whole - justNow > .3;
+  rest = hit ? Math.round(cfg.fps * 3) : Math.max(0, rest - 1);
+  burst = hit ? 1 : burst * Math.exp(-1 / cfg.fps / .7);
+  const glow = whole > .55 ? .6 * clip((whole - before - .15) / .25, 0, 1) : 0;
+  justNow += (whole - justNow) * (1 - Math.exp(-1 / cfg.fps / .4));
+  before += (whole - before) * (1 - Math.exp(-1 / cfg.fps / 20));
+  return { hit, level: burst > .05 ? Math.max(burst, glow) : glow };
+}
+// TV mode: every zone moves a third of the way to the average of them all, one that
+// is brighter than usual (a window in a dark room) is held back, neighbours are
+// mixed until no small part stands out, and all of it is dimmer.
+function softer(lights, usual, level) {
+  const all = lights.flat(), average = [0, 1, 2].map(k => all.reduce((sum, c) => sum + c[k], 0) / all.length);
+  lights = lights.map(zones => zones.map(c => {
+    const mix = c.map((v, k) => v + (average[k] - v) * .35), most = Math.max(...mix);
+    const to = most > usual ? usual + (most - usual) * .3 : most;
+    // Less contrast than "gamma" gives, which comes later: undo that here.
+    const want = Math.pow(cfg.tv_brightness * level * Math.pow(to, 1.2), 1 / cfg.gamma);
+    return mix.map(v => most ? v / most * want : 0);
+  }));
+  for (let i = 0; i < 7; i++) lights = meet(lights.map((zones, n) => blend(zones, LIGHTS[n].joints)));
+  return lights;
+}
 
 // ----------------------------------------------------------------- colours
 
@@ -266,6 +303,23 @@ if (process.argv[2] === 'pattern') {
 
 function run() {
   let closing = false, on = false, smooth = null, flash = 0, recent = 0, sent = [], speed = null, capture = null, lastFrame = 0, lastSync = -Infinity, frames = 0, fps = 0;
+  let edges = 0, last = null; // the last picture, for "/picture"
+  // Numbers about the picture without its black bars, for TV mode and to tune the
+  // settings with. 0 to 1, colours 0 to 255.
+  function measure({ px, o, w, h }) {
+    const [x0, x1, y0, y1] = lastCrop && lastCrop.w === w && lastCrop.h === h ? lastCrop.box : [0, w, 0, h], sum = [0, 0, 0]; let n = 0, all = 0, bright = 0, dark = 0;
+    for (let y = y0; y < y1; y += 3) for (let x = x0; x < x1; x += 3) {
+      const p = o + (y * w + x) * 3, r = px[p], g = px[p + 1], b = px[p + 2], most = Math.max(r, g, b);
+      sum[0] += r; sum[1] += g; sum[2] += b;
+      n++; all += most; if (most > 200) bright++; if (most < 30) dark++;
+    }
+    return { whole: all / n / 255, bright: bright / n, dark: dark / n, colour: sum.map(v => Math.round(v / n)) };
+  }
+  function report() {
+    if (!on || waiting || !last) return {};
+    const r = v => Math.round(v * 1000) / 1000, { whole, bright, dark, colour } = measure(last);
+    return { edges: r(edges), whole: r(whole), bright: r(bright), dark: r(dark), colour, lights: sent.length ? sent[0][0] : [] };
+  }
   let waiting = false; // on, but no picture for a minute: light off until there is one
 
   // UDP gets lost, above all while the Wi-Fi wakes up: repeat on/off until the
@@ -301,8 +355,11 @@ function run() {
     // How bright the whole picture is. Suddenly very bright: a flash or an explosion.
     // "calm" leaves that alone (1), and comes back in half a second (to 0).
     const all = lights.flat(), usual = all.reduce((sum, c) => sum + Math.max(...c), 0) / all.length;
-    if (!smooth) { flash = 0; recent = usual; scene = null; }
+    edges = usual;
+    if (!smooth) { flash = 0; recent = usual; scene = before = null; burst = rest = 0; }
     look(all);
+    let hit = false;
+    if (background) { const m = moment(measure(last).whole); hit = m.hit; lights = softer(lights, usual, m.level); }
     flash = usual > .65 && usual - recent > .4 ? 1 : flash * .85;
     recent = recent * .7 + usual * .3;
     if (!calmness) {
@@ -316,12 +373,15 @@ function run() {
       // "calm" mixes neighbours, a few soft areas instead of many small ones, and
       // moves every colour like a weight on a spring, as HyperHDR does: it starts
       // and stops softly, but is not slow. A flash does not wait for the spring.
-      for (let i = Math.round(9 * calmness); i > 0; i--) lights = meet(lights.map((zones, n) => blend(zones, LIGHTS[n].joints)));
-      if (!smooth || !speed || flash === 1) { smooth = lights; speed = lights.map(zones => zones.map(() => [0, 0, 0])); }
-      const dt = 1 / cfg.fps / 4, pull = Math.min(6 / calmness, .5 / dt);
+      // TV mode is mixed already, and has its own flashes and a weaker spring.
+      for (let i = background ? 0 : Math.round(9 * calmness); i > 0; i--) lights = meet(lights.map((zones, n) => blend(zones, LIGHTS[n].joints)));
+      if (!smooth || (background ? hit : flash === 1)) { smooth = lights; speed = null; }
+      if (!speed) speed = lights.map(zones => zones.map(() => [0, 0, 0]));
+      const dt = 1 / cfg.fps / 4, most = .5 / dt;
       smooth = smooth.map((zones, n) => zones.map((c, i) => c.map((v, k) => {
-        let s = speed[n][i][k];
+        let s = speed[n][i][k]; const pull = Math.min(most, !background ? 6 / calmness : lights[n][i][k] < v ? 1.6 : 1.1);
         for (let q = 0; q < 4; q++) { s += (pull * pull * (lights[n][i][k] - v) - 2 * pull * s) * dt; v += s * dt; }
+        if (v < 0) v = s = 0; // two springs in one can go too far
         speed[n][i][k] = s; return v;
       })));
     }
@@ -389,7 +449,7 @@ function run() {
       if (!s) return; // no answer: change nothing
       if (!off && !tvWasOn && auto()) start();
       if (off && on) stop('TV ' + s);
-      if (off) setAction(false); // action mode is for one evening
+      if (off) setModes(tvMode, false); // action mode is for one evening
       if (off === tvWasOn) log('TV', s);
       tvWasOn = !off;
     });
@@ -406,8 +466,9 @@ function run() {
     if (!allowed.includes(q.socket.remoteAddress)) return q.socket.destroy();
     const reply = (code = 200) => {
       a.writeHead(code, { 'Content-Type': 'application/json' });
-      a.end(JSON.stringify({ on, auto: auto(), action, fps }) + '\n');
+      a.end(JSON.stringify({ on, auto: auto(), tv: tvMode, action, fps }) + '\n');
     };
+    if (q.method === 'GET' && q.url === '/picture') { a.writeHead(200, { 'Content-Type': 'application/json' }); return a.end(JSON.stringify(report()) + '\n'); }
     if (q.method !== 'POST') return reply();
     let body = '';
     q.on('data', d => { body += d; if (body.length > 100) q.destroy(); });
@@ -415,7 +476,11 @@ function run() {
       if (body === 'off') { stop('by hand'); return reply(); }
       if (body === 'on' && closing) return reply(503);
       if (body === 'on') return tvState((s, off) => { if (off) return reply(409); start(); reply(); });
-      if (body === 'action on' || body === 'action off') { setAction(body === 'action on'); log(body); return reply(); }
+      if (body === 'action on' || body === 'action off') { setModes(tvMode, body === 'action on'); log(body); return reply(); }
+      if (body === 'tv on' || body === 'tv off') {
+        try { if (body === 'tv on') fs.writeFileSync(TV_MODE, ''); else if (tvMode) fs.unlinkSync(TV_MODE); } catch (e) { log(body, e.message); return reply(500); }
+        setModes(body === 'tv on', action); log(body); return reply();
+      }
       if (body !== 'auto on' && body !== 'auto off') return reply(400);
       try {
         if (body === 'auto off') fs.writeFileSync(NO_AUTO, ''); else if (!auto()) fs.unlinkSync(NO_AUTO);
@@ -439,7 +504,7 @@ function run() {
     const image = ref(m, field(m, ref(m, field(m, t, 1)), 1));
     const data = ref(m, field(m, image, 0)), size = m.readUInt32LE(data);
     const w = m.readInt32LE(field(m, image, 1)), h = m.readInt32LE(field(m, image, 2));
-    if (w * h * 3 === size) show(zoneColours(m, data + 4, w, h));
+    if (w * h * 3 === size) { last = { px: m, o: data + 4, w, h }; show(zoneColours(m, data + 4, w, h)); }
   }
   // The "registered" answer that Hyperion would give.
   const ANSWER = Buffer.alloc(32);

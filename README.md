@@ -17,8 +17,8 @@ picture -> PicCap's hyperion-webos -> sync.js -> your light (local network)
 - Starts and stops with the TV
 - 25 updates a second, each zone of the light with its own colour
 - Ignores the black bars in films
-- Keeps very dim colours clean: these lights can't mix them, so dark blue turned
-  pink and dark brown orange. Now a dark scene gets one soft colour, warm or cold
+- Two [modes](#modes): action, and calm for normal TV
+- No false colours: these lights can't mix very dim ones, so dark scenes turn them off
 - One small Node.js file, using the Node.js that is already on the TV
 
 ## Tested with
@@ -97,13 +97,12 @@ picture.
 | `light` | | IPv4 address of the light (required, or `lights`) |
 | `layout` | | which zone looks at which part of the picture (required, or `lights`) |
 | `lights` | | for more than one light, see [Two lights](#two-lights) |
+| `light_brightness` | 100 | brightness of the light itself, 1 to 100. Keep it high: a light that is set low has only a few steps left. Mine was at 18, and dim brown came out red, yellow and purple. It stays like this afterwards; to use the light as a lamp, set its brightness in the Govee app |
+| `brightness` | 0.45 | how bright the colours are in action mode |
+| `calm_brightness` | 0.4 | the same in calm mode |
+| `gamma` | 1.1 | more = darker dark scenes |
+| `dark` | 0.07 | scenes darker than this turn the lights off, 0.01 to 1. More = off more often |
 | `saturation` | 1.2 | more = stronger colours |
-| `gamma` | 1.5 | more = darker dark scenes |
-| `brightness` | 1.05 | |
-| `dim_green` | 0 | up to this much more green in dim colours, 0 to 1. My light looks pink when dim: 0.15 fixed that |
-| `dim_blue` | 0 | up to this much less blue in dim colours, 0 to 1. Try 0.1 to 0.3 if dark brown looks purple; too much makes other colours look strange |
-| `calm` | 0 | 0 to 1, for normal TV: more = softer. Neighbouring zones are mixed into a few soft areas, and colours start and stop softly, like a weight on a spring (an idea from [HyperHDR](https://github.com/awawa-dev/HyperHDR)). When the whole picture suddenly gets very bright (lightning, an explosion), it still comes at once. I use 0.7 |
-| `tv_brightness` | 0.5 | how bright [TV mode](#tv-mode) gets, 0 to 1. Less = harder to notice |
 | `white` | [1, 1, 1] | red, green and blue of white, 0 to 1. My light's white looked bluish next to the TV: [0.96, 1, 0.9] fixed that |
 | `joints` | [] | zones after which a new section of the light starts, see below |
 | `ends_meet` | false | two lights that touch with their last zones: true gives both ends the same colour |
@@ -153,19 +152,28 @@ needed its own `white` and `joints`. See
 side and half of the top, the other does the same on the right. The test pattern
 then shows on both.
 
-## TV mode
+## Modes
 
-For every day, when the lights should not be noticed: dark almost all the time. A
-flash or an explosion lights them at once, and a scene much brighter than the ones
-before gives a soft glow that slowly goes away. Turn it on from the TV, or
-[from Home Assistant](#switch-it-from-home-assistant):
+- **Action** (the default): fast, with every detail. A new scene is there at once, and
+  in a dark scene the lights are off at once. A big explosion in the middle lights the
+  whole wall.
+- **Calm**, for normal TV: neighbouring zones are mixed into a few soft areas, and
+  colours start and stop softly, like a weight on a spring (an idea from
+  [HyperHDR](https://github.com/awawa-dev/HyperHDR)). In a dark scene the lights fade to
+  off in about a second. Only a sudden flash (lightning, an explosion) comes at once.
+
+The colours are the same in both. The lights are all on, or all off in a dark scene: in a
+black or very dim part of the picture a zone gets the least light that still has a clean
+colour, so there are no holes in the light.
+
+In both, a picture that stands still gives lights that stand still. To change the mode,
+on the TV or [from Home Assistant](#switch-it-from-home-assistant):
 
 ```sh
-curl -d 'tv on' http://127.0.0.1:8094/    # or 'tv off'
+curl -d 'action off' http://127.0.0.1:8094/    # calm; 'action on' = action
 ```
 
-It stays on until you turn it off, also after a restart. Still too bright, or too
-faint? Change `tv_brightness`.
+It stays like that until you change it, also after a restart.
 
 ## Switch it from Home Assistant
 
@@ -177,15 +185,16 @@ password, so only list addresses you trust. Then `POST` one of these to
 |---|---|
 | `on` / `off` | now; `off` lasts until the TV is next turned on |
 | `auto on` / `auto off` | whether the lights start with the TV |
-| `tv on` / `tv off` | [TV mode](#tv-mode): dark, except for flashes and bright moments. Stays as it is until you change it |
-| `action on` / `action off` | for an action film or a concert: as if `calm` were 0 (and without TV mode), so faster and with more detail, until the TV is turned off |
+| `action on` / `action off` | action or calm [mode](#modes). Stays as it is until you change it |
 
 `GET /picture` answers with numbers about the picture on the TV now, to tune the
-settings with: how bright the `edges` and the `whole` picture are, how much of it is
+settings with: how bright the `edges` and the `whole` picture are, how `strong` its light is (the same, but bright parts count more), how much of it is
 very `bright` or `dark` (all 0 to 1), its average `colour`, and the first zone of
 the `lights` (0 to 255).
 
-`GET /` answers `{"on":true,"auto":true,"tv":false,"action":false,"fps":25}`.
+`GET /lights` answers with the colours of all zones now, a list per light, and `GET /frame` with the picture itself (.ppm).
+
+`GET /` answers `{"on":true,"auto":true,"action":true,"fps":25}`.
 
 ```yaml
 rest_command:

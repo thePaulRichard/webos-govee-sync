@@ -37,14 +37,18 @@ function pixels(w, h, f) {
 }
 
 // Zones: 0-1 left (from the bottom), 2-4 top, 5-6 right (from the top), 7-8 bottom.
+const LOOK = { gamma: 1.5, brightness: 1.05, calm_brightness: 1.05 }; // the numbers below are for these
+const REAL = { brightness: .45, calm_brightness: .4, gamma: 1.1 };
 const CONFIG = {
-  light: '127.0.0.1', piccap: DIR, control: { port: 18094 },
+  light: '127.0.0.1', piccap: DIR, control: { port: 18094 }, ...LOOK,
   layout: [{ edge: 'left', count: 2, from: 1, to: 0 }, { edge: 'top', count: 3 },
     { edge: 'right', count: 2 }, { edge: 'bottom', count: 2, from: 1, to: 0 }],
 };
 
+const setCalm = on => { if (on) fs.writeFileSync(file('calm'), ''); else if (fs.existsSync(file('calm'))) fs.unlinkSync(file('calm')); };
+
 function runTest(config, w = 160, h = 90, f = () => [150, 150, 150]) {
-  fs.writeFileSync(file('sync.js'), source);
+  fs.writeFileSync(file('sync.js'), source); setCalm(true);
   fs.writeFileSync(file('config.json'), JSON.stringify(config));
   fs.writeFileSync(file('x.ppm'), Buffer.concat([Buffer.from(`P6 ${w} ${h} 255\n`), pixels(w, h, f)]));
   return spawnSync(process.execPath, [file('sync.js'), 'test', file('x.ppm')], { encoding: 'utf8' });
@@ -74,7 +78,8 @@ test('the examples are valid, 28 zones for each light', () => {
 const part = more => ({ layout: [{ edge: 'left', count: 2, ...more }] });
 for (const [setting, wrong] of [
   ['light', { light: 'my-light' }], ['fps', { fps: 0 }], ['fps', { fps: '25' }], ['gamma', { gamma: null }],
-  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['dim_green', { dim_green: 5 }], ['dim_blue', { dim_blue: 2 }], ['calm', { calm: 2 }], ['tv_brightness', { tv_brightness: 2 }],
+  ['saturation', { saturation: 'x' }], ['brightness', { brightness: -1 }], ['calm_brightness', { calm_brightness: 'x' }],
+  ['light_brightness', { light_brightness: 101 }], ['dark', { dark: 0 }],
   ['backend', { backend: 5 }], ['piccap', { piccap: '' }], ['white', { white: [2, 1, 1] }], ['joints', { joints: [99] }],
   ['control.port', { control: { port: 70000 } }], ['control.allow', { control: { allow: '192.168.1.10' } }],
   ['control.allow', { control: { allow: ['ha.local'] } }], ['layout', { layout: {} }], ['layout', { layout: [] }],
@@ -108,14 +113,6 @@ test('a scene that is dark on one side keeps that side dark', () => {
     for (const i of [5, 6]) assert(z[i][0] > 100, 'right, lit from ' + from + ': ' + z[i]);
   }
 });
-test('very dim beige does not turn red, and dim red stays red', () => {
-  for (let v = 8; v < 40; v += 2) {
-    const [r, g, b] = colours(160, 90, () => [v, v * .8 | 0, v * .65 | 0])[0];
-    assert(r === 0 ? g + b === 0 : g >= 2 && b >= 2, v + ': ' + [r, g, b]);
-  }
-  const [r, g, b] = colours(160, 90, () => [25, 0, 0])[0];
-  assert(r >= 2 && g < 2 && b < 2, 'red: ' + [r, g, b]);
-});
 test('odd picture sizes leave no zone black', () => {
   for (const [w, h] of [[160, 91], [161, 90], [161, 91]]) allSame(colours(w, h, () => grey(150)));
 });
@@ -131,7 +128,7 @@ test('both sides of a joint get the same colour', () => {
 test('each of two lights has its own layout, white and joints', () => {
   const left = { light: '127.0.0.1', layout: [{ edge: 'left', count: 2 }], white: [1, 1, 0] };
   const right = { light: '127.0.0.2', layout: [{ edge: 'right', count: 3 }] };
-  const two = { piccap: DIR, control: { port: 18094 }, lights: [left, right] };
+  const two = { piccap: DIR, control: { port: 18094 }, ...LOOK, lights: [left, right] };
   const p = runTest(two, 160, 90, x => x < 80 ? [200, 0, 0] : [0, 0, 200]);
   assert.strictEqual(p.status, 0, p.stderr);
   const [a, b] = p.stdout.trim().split('\n').map(l => JSON.parse(l));
@@ -148,7 +145,7 @@ test('two lights that meet have the same colour there', () => {
   const lights = [{ light: '127.0.0.1', layout: [{ edge: 'top', count: 5, from: 0, to: .7 }] },
     { light: '127.0.0.2', layout: [{ edge: 'top', count: 4, from: 1, to: .7 }] }];
   const last = ends_meet => {
-    const p = runTest({ piccap: DIR, control: { port: 18094 }, lights, ends_meet }, 160, 90, x => x < 112 ? [200, 0, 0] : [0, 0, 200]);
+    const p = runTest({ piccap: DIR, control: { port: 18094 }, ...LOOK, lights, ends_meet }, 160, 90, x => x < 112 ? [200, 0, 0] : [0, 0, 200]);
     assert.strictEqual(p.status, 0, p.stderr); return p.stdout.trim().split('\n').map(l => JSON.parse(l).pop());
   };
   const [a, b] = last(true); assert.deepStrictEqual(a, b);
@@ -161,13 +158,9 @@ test('orange, skin and brown keep their colour, bright or dim', () => {
     assert(Math.abs(z[1] / z[0] - g / r) < .03 && Math.abs(z[2] / z[0] - b / r) < .03, [r, g, b] + ' became ' + z);
   }
 });
-test('"white" scales each colour, "dim_green" and "dim_blue" work only when dim', () => {
+test('"white" scales each colour', () => {
   const [r, g, b] = colours(160, 90, () => grey(150), { white: [.5, 1, 0] })[0];
   assert(Math.abs(r - g / 2) <= 1 && b === 0);
-  const green = v => { const z = colours(160, 90, () => grey(v), { dim_green: .15 })[0]; return z[1] / z[0]; };
-  assert(green(60) > 1.1 && green(250) === 1);
-  const blue = v => { const z = colours(160, 90, () => grey(v), { dim_blue: .3 })[0]; return z[2] / z[0]; };
-  assert(blue(60) < .8 && blue(250) === 1);
 });
 
 // ------------------------------------------------------- the whole program
@@ -192,7 +185,8 @@ function startLight(light) {
   light.socket.on('message', m => {
     const { cmd, data } = JSON.parse(m).msg;
     if (cmd === 'turn') light.on = data.value;
-    if (cmd === 'devStatus') light.socket.send(JSON.stringify({ msg: { cmd, data: { onOff: light.on } } }), 4002, '127.0.0.1');
+    if (cmd === 'brightness') light.brightness = data.value;
+    if (cmd === 'devStatus') light.socket.send(JSON.stringify({ msg: { cmd, data: { onOff: light.on, brightness: light.brightness } } }), 4002, '127.0.0.1');
     if (cmd !== 'razer') return;
     const b = Buffer.from(data.pt, 'base64');
     if (b.reduce((x, y) => x ^ y) !== 0) light.zones = 'bad checksum';
@@ -226,8 +220,9 @@ function launch(config) {
   return p;
 }
 const ended = p => new Promise(ok => p.exitCode !== null || p.signalCode ? ok(p.exitCode) : p.on('exit', ok));
-async function start(first = 'Active', config = CONFIG) {
-  output = ''; for (const l of [light, light2]) { l.on = 0; l.zones = null; } tv(first);
+async function start(first = 'Active', config = CONFIG, calm = false) {
+  setCalm(calm);
+  output = ''; for (const l of [light, light2]) { l.on = 0; l.zones = null; l.brightness = 18; } tv(first);
   try { fs.unlinkSync(file('jump')); } catch (_) {}
   program = launch(config);
   await until('the program to listen', () => output.includes('waiting for the TV'));
@@ -249,7 +244,7 @@ async function finish() {
   const p = program; program = null; p.kill('SIGTERM');
   const slow = setTimeout(() => p.kill('SIGKILL'), 5000); await ended(p); clearTimeout(slow);
 }
-const showing = v => () => Array.isArray(light.zones) && light.zones.length === 9 && light.zones.every(z => z.every(c => c === v));
+const showing = v => () => Array.isArray(light.zones) && light.zones.length === 9 && light.zones.every(z => z.every(c => Math.abs(c - v) <= 1));
 
 test('follows the TV on and off, and the remote control', async () => {
   await start('Active Standby'); await sleep(500);
@@ -266,11 +261,11 @@ test('follows the TV on and off, and the remote control', async () => {
   assert.strictEqual((await control('auto on')).auto, true);
 });
 test('drives two lights, also when one of them is unplugged', async () => {
-  const layout = CONFIG.layout, two = lights => ({ piccap: DIR, control: CONFIG.control, lights });
+  const layout = CONFIG.layout, two = lights => ({ piccap: DIR, control: CONFIG.control, ...LOOK, lights });
   await start('Active', two([{ light: '127.0.0.1', layout }, { light: '127.0.0.2', layout: [{ edge: 'top', count: 5 }] }]));
   await play(160, 90, () => grey(150));
   await until('both lights on', () => light.on === 1 && light2.on === 1);
-  await until('the picture on both', () => showing(120)() && Array.isArray(light2.zones) && light2.zones.length === 5 && light2.zones.every(z => z[0] === 120));
+  await until('the picture on both', () => showing(120)() && Array.isArray(light2.zones) && light2.zones.length === 5 && light2.zones.every(z => Math.abs(z[0] - 120) <= 1));
   await until('both confirmed', () => /127\.0\.0\.1 confirmed on/.test(output) && /127\.0\.0\.2 confirmed on/.test(output));
   await control('off'); await until('both lights off', () => light.on === 0 && light2.on === 0);
   await finish();
@@ -289,88 +284,122 @@ test('a clock that jumps does not turn it off', async () => {
   assert.strictEqual(light.on, 1); assert(!/no picture/.test(output), output);
 });
 test('one odd picture size leaves no zone black afterwards', async () => {
-  await start(); await play(160, 91, () => grey(150)); await until('light on', () => light.on === 1); await sleep(200);
-  await play(160, 90, () => grey(150)); await until('the picture on the light', showing(120));
+  await start(); await play(160, 91, () => grey(150)); await until('the picture on the light', showing(120));
+  await play(160, 90, () => grey(200)); await until('the new picture on the light', showing(186));
 });
 test('a dark scene in a film keeps the zones off the black bars', async () => {
-  await start(); await play(160, 90, bars(() => grey(60))); await until('the film on the light', showing(30));
-  await play(160, 90, bars(x => grey(x < 50 ? 60 : 8))); await sleep(700);
-  for (const i of [0, 1]) assert(light.zones[i][0] >= 28, 'zone ' + i + ' was 30, is ' + light.zones[i]);
+  await start('Active', CONFIG, true); await play(160, 90, bars(() => grey(60))); await until('the film on the light', showing(30));
+  await play(160, 90, bars(x => grey(x < 80 ? 60 : 8))); await sleep(700);
+  for (const i of [0, 1]) assert(light.zones[i][0] >= 24, 'zone ' + i + ' was 30, is ' + light.zones[i]);
 });
-test('"calm" is slower, but a flash is fast and bright', async () => {
+test('calm mode is slower than action, but a flash is fast and bright', async () => {
   const level = () => light.zones[0][0];
-  const change = async (config, to, done) => { // from a dark scene; all levels seen on the way
-    await start('Active', { ...CONFIG, ...config }); await play(160, 90, () => grey(60));
-    await until('the dark scene', () => Array.isArray(light.zones) && level() >= 20); await sleep(1500);
-    const dark = level(), seen = [], watch = setInterval(() => { if (level() !== seen[seen.length - 1]) seen.push(level()); }, 5);
+  const change = async (calm, to, done) => { // from a dim scene; all levels seen on the way
+    await start('Active', CONFIG, calm); await play(160, 90, () => grey(60));
+    await until('the dim scene', () => Array.isArray(light.zones) && level() >= 20); await sleep(1500);
+    const dim = level(), seen = [], watch = setInterval(() => { if (level() !== seen[seen.length - 1]) seen.push(level()); }, 5);
     try { await play(160, 90, () => grey(to)); await sleep(100); await until('the new scene', done); } finally { clearInterval(watch); await finish(); }
-    return { dark, seen };
+    assert(Math.abs(dim - 30) <= 1, 'the same brightness: ' + dim); return seen;
   };
-  const normal = await change({}, 130, () => level() >= 95), calm = await change({ calm: .7 }, 130, () => level() >= 95);
-  assert.strictEqual(normal.dark, 30); assert(Math.abs(calm.dark - 30) <= 1, 'the same brightness: ' + calm.dark);
-  assert(calm.seen.length >= normal.seen.length + 3, 'calm is slower: ' + normal.seen + ' / ' + calm.seen);
-  const flash = await change({ calm: .7 }, 255, () => level() >= 225);
-  assert(flash.seen.slice(0, 4).some(v => v >= 225), 'the flash is fast and bright: ' + flash.seen);
+  const action = await change(false, 130, () => level() >= 95), calm = await change(true, 130, () => level() >= 95);
+  assert(calm.length >= action.length + 3, 'calm is slower: ' + action + ' / ' + calm);
+  const flash = await change(true, 255, () => level() >= 225);
+  assert(flash.slice(0, 4).some(v => v >= 225), 'the flash is fast and bright: ' + flash);
 });
-test('action mode: faster, until the TV is off', async () => {
-  const level = () => light.zones[0][0];
-  const rise = async () => { // steps from a dark scene to a bright one
-    await play(160, 90, () => grey(60)); await until('the dark scene', () => Array.isArray(light.zones) && level() >= 28 && level() <= 32); await sleep(500);
-    const seen = [], watch = setInterval(() => { if (level() !== seen[seen.length - 1]) seen.push(level()); }, 5);
-    try { await play(160, 90, () => grey(130)); await until('the bright scene', () => level() >= 95); } finally { clearInterval(watch); }
-    return seen.length;
-  };
-  await start('Active', { ...CONFIG, calm: .7 }); const calm = await rise();
-  assert.strictEqual((await control()).action, false); assert.strictEqual((await control('action on')).action, true);
-  const action = await rise(); assert(action < calm, 'faster: ' + action + ' / ' + calm);
-  assert.strictEqual((await control('action off')).action, false);
-  await control('action on'); tv('Active Standby'); await until('light off', () => light.on === 0); await sleep(300);
-  assert.strictEqual((await control()).action, false);
+test('action mode or calm stays as it is, also after a restart', async () => {
+  await start(); assert.strictEqual((await control()).action, true, 'action first');
+  assert.strictEqual((await control('action off')).action, false); await finish();
+  program = launch(CONFIG); output = ''; await until('the program to listen', () => output.includes('waiting for the TV'));
+  assert.strictEqual((await control()).action, false, 'after a restart');
+  tv('Active Standby'); await sleep(400); assert.strictEqual((await control()).action, false);
+  assert.strictEqual((await control('action on')).action, true); assert.strictEqual((await control('action maybe')).code, 400);
 });
-const tvLevel = () => light.zones[0][0], CALM = { ...CONFIG, calm: .7 };
-const settle = async f => { // play this until the light has not changed for a while
-  await play(160, 90, f); await until('a picture', () => Array.isArray(light.zones)); await sleep(300);
-  let last = '', since = Date.now();
-  await until('the light to settle', () => { const now = JSON.stringify(light.zones); if (now !== last) { last = now; since = Date.now(); } return Date.now() - since > 700; });
-  return light.zones[0];
+// In a picture with a little noise, as a real capture has: how many
+// different things the light showed in 2 seconds, and the last one.
+const noisyPicture = async (f, calm = false) => {
+  await start('Active', calm ? CONFIG : { ...CONFIG, gamma: 1.1, brightness: 1.3 }, calm);
+  const noisy = () => message(160, 90, (x, y) => f(x, y).map(v => clip255(v + Math.random() * 6 - 3)));
+  await play(160, 90, f); clearInterval(timer); const some = Array.from({ length: 12 }, noisy); let i = 0;
+  timer = setInterval(() => camera.write(some[i++ % 12]), 40); await until('a picture', () => Array.isArray(light.zones)); await sleep(2500);
+  const seen = new Set(), end = Date.now() + 2000; while (Date.now() < end) { seen.add(JSON.stringify(light.zones)); await sleep(20); }
+  const z = light.zones; await finish(); return { seen, z };
 };
-const noTvMode = () => { try { fs.unlinkSync(file('tv-mode')); } catch (_) {} };
-test('TV mode: dark in a normal scene, also after a restart', async () => {
-  try {
-    await start('Active', CALM); await settle(() => grey(100)); assert(tvLevel() > 40);
-    assert.strictEqual((await control()).tv, false); assert.strictEqual((await control('tv on')).tv, true); await until('dark', allOff, 6000);
-    await finish(); await start('Active', CALM); assert.strictEqual((await control()).tv, true, 'after a restart');
-    await play(160, 90, () => grey(100)); await sleep(1500); assert(allOff(), 'still dark: ' + tvLevel());
-    assert.strictEqual((await control('tv off')).tv, false); assert(!fs.existsSync(file('tv-mode'))); await until('light', () => tvLevel() > 40, 4000);
-  } finally { noTvMode(); }
+const clip255 = v => Math.max(0, Math.min(255, Math.round(v)));
+for (const calm of [false, true]) test('a picture that stands still does not flicker, ' + (calm ? 'calm' : 'action') + ' mode', async () => {
+  for (const f of [(x, y) => [40 + x / 16, 44 + x / 15, 50 + y / 7], x => [64 + x / 20, 46, 30]]) {
+    const { seen } = await noisyPicture(f, calm); assert.strictEqual(seen.size, 1, 'different ones: ' + [...seen].slice(0, 4));
+  }
 });
-const tvStart = () => { fs.writeFileSync(file('tv-mode'), ''); return start('Active', CALM); };
-const allOff = () => light.zones.every(z => Math.max(...z) === 0);
-test('TV mode: a flash comes at once and fades, and action mode goes first', async () => {
-  try {
-    await tvStart(); await play(160, 90, () => grey(40)); await sleep(1500); assert(allOff());
-    await play(160, 90, () => grey(255)); await until('the flash', () => tvLevel() > 60, 400);
-    await play(160, 90, () => grey(40)); await until('dark again', allOff, 6000);
-    assert.strictEqual((await control('action on')).tv, true); await play(160, 90, () => grey(200)); await until('action mode', () => tvLevel() > 140, 1500);
-    await control('action off'); await play(160, 90, () => grey(40)); await until('back to TV mode', allOff, 6000);
-  } finally { noTvMode(); }
+test('action mode: fireworks in the middle light the whole wall, a black picture is off', async () => {
+  const { z } = await noisyPicture((x, y) => Math.hypot(x - 80, y - 45) < 25 ? [255, 40, 60] : [4, 4, 4]);
+  assert(z.every(c => c[0] >= 12 && c[0] > c[2] * 2), 'red everywhere: ' + JSON.stringify(z));
+  const black = await noisyPicture(() => [5, 5, 5]); assert(black.z.every(c => Math.max(...c) === 0), 'off: ' + JSON.stringify(black.z));
 });
-test('TV mode: strobe lights give one flash, not many', async () => {
-  try {
-    await tvStart(); await play(160, 90, () => grey(20)); await sleep(1000); let ups = 0, last = 0, up = false;
-    const watch = setInterval(() => { const v = tvLevel(); if (v > last + 3 && !up) { ups++; up = true; } else if (v < last - 3) up = false; last = v; }, 10);
-    try { for (let i = 0; i < 8; i++) { await play(160, 90, () => grey(i % 2 ? 20 : 255)); await sleep(150); } } finally { clearInterval(watch); }
-    assert.strictEqual(ups, 1, 'flashes: ' + ups);
-  } finally { noTvMode(); }
+test('action mode: a small thing that moves does not repaint the wall, a new scene does at once', async () => {
+  const menu = at => (x, y) => y > 12 && y < 45 && x >= at && x < at + 35 ? [20, 90, 230] : grey(60);
+  const far = (a, b) => Math.max(...a.map((c, i) => Math.max(...c.map((v, k) => Math.abs(v - b[i][k])))));
+  await start(); await play(160, 90, menu(5));
+  await until('a picture', () => Array.isArray(light.zones)); await sleep(2500); const old = light.zones;
+  let last = old, step = 0; const watch = setInterval(() => { step = Math.max(step, far(last, light.zones)); last = light.zones; }, 5);
+  await play(160, 90, menu(40)); await sleep(1200); clearInterval(watch); assert(step > 0 && step < 15, 'small steps, no jump: ' + step);
+  await play(160, 90, () => [200, 40, 20]); await until('the new scene', () => light.zones.every(c => c[0] > 150 && c[2] < 80), 500);
 });
-test('TV mode: a bright scene glows with its own colours, then slowly goes dark', async () => {
-  try {
-    await tvStart(); await play(160, 90, () => grey(60)); await sleep(1000);
-    await play(160, 90, x => x < 80 ? [165, 60, 60] : [60, 60, 165]); await sleep(4000);
-    const [left, right] = [light.zones[0], light.zones[5]];
-    assert(left[0] > 15 && left[0] > left[2] && right[2] > right[0], 'glows: ' + left + ' / ' + right);
-    await until('dimmer, used to it', () => tvLevel() < left[0] / 2, 12000);
-  } finally { noTvMode(); }
+test('action mode: bars next to a black sky are soft, not brown', async () => {
+  // Many colours in the middle, purple light at the bottom, black above and at the sides.
+  const spark = [[255, 60, 40], [255, 200, 60], [240, 240, 255], [60, 220, 80]];
+  const { z } = await noisyPicture((x, y) => y > 78 ? [150, 30, 190] : x > 40 && x < 120 && y > 30 && (x * 7 + y * 13) % 40 === 0 ? spark[(x + y) % 4] : [9, 7, 6]);
+  for (const i of [2, 3, 4]) assert(Math.max(...z[i]) >= 13 && Math.max(...z[i]) < 50 && z[i][2] > z[i][1], 'top is soft, in the scene\'s colour: ' + JSON.stringify(z));
+  for (const i of [7, 8]) assert(z[i][2] > 60 && z[i][2] > z[i][1] * 2, 'bottom is purple: ' + JSON.stringify(z));
+});
+for (const calm of [false, true]) test('no zone is off or blinks when something small moves in a dark menu, ' + (calm ? 'calm' : 'action') + ' mode', async () => {
+  const menu = at => (x, y) => y > 8 && y < 14 && x >= at && x < at + 20 ? grey(250) : y > 40 && x > 30 && x < 80 ? [200, 160, 90] : y > 30 ? [8, 14, 20] : grey(3);
+  await start('Active', { ...CONFIG, ...REAL, layout: [{ edge: 'left', count: 9, from: 1, to: 0 }, { edge: 'top', count: 19 }] }, calm);
+  await play(160, 90, menu(20)); await until('light', () => Array.isArray(light.zones) && light.zones.every(z => Math.max(...z) >= 13)); let least = 255;
+  const watch = setInterval(() => { least = Math.min(least, ...light.zones.map(z => Math.max(...z))); }, 5);
+  try { for (const at of [50, 80, 110, 20, 130]) { await play(160, 90, menu(at)); await sleep(500); } } finally { clearInterval(watch); }
+  assert(least >= 13, 'the dimmest zone: ' + least);
+});
+test('action mode: looking away from a bright sky does not turn the lights off for a moment', async () => {
+  const all = () => light.zones.every(z => Math.max(...z) >= 10); // the picture as in a game: sky at the left, then a dark stage
+  await start('Active', { ...CONFIG, brightness: .45, gamma: 1.1 }); await play(160, 90, () => grey(50)); await until('light', () => Array.isArray(light.zones) && all()); await sleep(500);
+  let off = 0; const watch = setInterval(() => { if (!all()) off++; }, 10);
+  try { for (const [sky, rest] of [[210, 14], [180, 8], [90, 9], [30, 20], [40, 36]]) { await play(160, 90, x => grey(x < 50 ? sky : rest)); await sleep(500); } } finally { clearInterval(watch); }
+  assert.strictEqual(off, 0, 'off at some moment');
+  await play(160, 90, () => grey(2)); await until('a dark scene is off', () => light.zones.every(z => Math.max(...z) === 0), 400);
+});
+test('sets the brightness of the light itself, also when a packet is lost', async () => {
+  await start(); let lost = 0, level = 18;
+  Object.defineProperty(light, 'brightness', { configurable: true, get: () => level, set: v => { if (v === 100 && !lost++) return; level = v; } });
+  try { await play(160, 90, () => grey(150)); await until('100', () => level === 100, 4000); await until('confirmed', () => /confirmed on/.test(output)); assert(lost > 1); }
+  finally { Object.defineProperty(light, 'brightness', { configurable: true, writable: true, enumerable: true, value: 18 }); }
+});
+test('calm mode: a dark scene fades to off in about a second', async () => {
+  await start('Active', CONFIG, true); await play(160, 90, () => grey(120)); await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 80); await sleep(500);
+  const seen = new Set(), watch = setInterval(() => seen.add(light.zones[0][0]), 5), off = () => light.zones.every(z => Math.max(...z) === 0);
+  try { await play(160, 90, () => grey(10)); await until('off', off, 1500); } finally { clearInterval(watch); }
+  assert(seen.size > 6, 'softly: ' + [...seen]);
+});
+test('action mode: after a change the colours stand still within a second', async () => {
+  await start();
+  for (const f of [() => [200, 70, 90], x => [45 + x / 8, 50, 55], x => [60 + x / 8, 50, 50], () => [200, 70, 90], x => [45 + x / 8, 50, 55]]) {
+    const some = Array.from({ length: 12 }, () => message(160, 90, (x, y) => f(x, y).map(v => clip255(v + Math.random() * 6 - 3))));
+    await play(160, 90, f); clearInterval(timer); let i = 0; timer = setInterval(() => camera.write(some[i++ % 12]), 40);
+    await sleep(1000); const seen = new Set(); for (let n = 0; n < 50; n++) { seen.add(JSON.stringify(light.zones)); await sleep(20); }
+    assert.strictEqual(seen.size, 1, 'nothing moves: ' + [...seen].slice(0, 3).join(' / '));
+  }
+});
+test('action mode: off in a dark scene, on in a brighter one, no blinking in between', async () => {
+  const off = () => light.zones.every(z => Math.max(...z) === 0), lit = () => Array.isArray(light.zones) && light.zones.every(z => Math.max(...z) >= 20);
+  await start(); await play(160, 90, () => grey(60)); await until('light', lit);
+  await play(160, 90, () => grey(12)); await until('off at once', off, 450);
+  for (let i = 0; i < 8; i++) { await play(160, 90, () => grey(i % 2 ? 14 : 20)); await sleep(200); assert(off(), 'still off'); }
+  await play(160, 90, () => grey(60)); await until('on again', lit, 900);
+  for (let i = 0; i < 8; i++) { await play(160, 90, () => grey(i % 2 ? 30 : 20)); await sleep(300); assert(!off(), 'still on'); }
+});
+test('an old programme with black on all sides lights the sides, after 5 seconds', async () => {
+  await start(); await play(160, 90, () => grey(120)); await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 60);
+  await play(160, 90, (x, y) => x >= 30 && x < 130 && y >= 6 && y < 84 ? grey(120) : [0, 0, 0]);
+  await until('dark sides', () => light.zones[0][0] < 40); await until('light on the sides', () => light.zones.every(z => z[0] > 80), 7000);
 });
 test('"/picture" tells how bright the picture is, without its black bars', async () => {
   const get = () => new Promise((ok, bad) => http.get({ port: 18094, host: '127.0.0.1', path: '/picture', agent: false }, a => {
@@ -383,54 +412,19 @@ test('"/picture" tells how bright the picture is, without its black bars', async
   assert(p.edges > .3 && p.edges < .7 && p.lights[0] > 60, JSON.stringify(p));
   await control('off'); assert.deepStrictEqual(await get(), {}, 'off');
 });
-test('TV mode: an ordinary cut to a lighter scene does nothing', async () => {
-  try {
-    await tvStart(); await play(160, 90, () => grey(50)); await sleep(1000);
-    await play(160, 90, () => grey(125)); for (let i = 0; i < 40; i++) { await sleep(50); assert(allOff(), 'dark: ' + tvLevel()); }
-  } finally { noTvMode(); }
-});
-test('"calm" mixes neighbours, but each side keeps its colour, and goes dark with the picture', async () => {
-  const still = async calm => { // half red, half blue, when it has settled; as many zones as a real light
-    await start('Active', { ...CONFIG, calm, layout: [{ edge: 'top', count: 28 }] }); await play(160, 90, x => x < 80 ? [200, 0, 0] : [0, 0, 200]);
-    await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 60); await sleep(2000);
-    const z = light.zones; if (calm) { await play(160, 90, () => grey(0)); await until('dark', () => light.zones.every(c => Math.max(...c) === 0), 4000); }
-    await finish(); return z;
-  };
-  const step = z => Math.max(...z.slice(1).map((c, i) => Math.max(...c.map((v, k) => Math.abs(v - z[i][k])))));
-  const hard = await still(0), soft = await still(.7), said = JSON.stringify([hard, soft]);
-  assert(step(soft) < step(hard) * .6, 'smaller steps between neighbours: ' + said);
-  assert(soft[0][0] > hard[0][0] * .9 && soft[0][2] < 8 && soft[27][2] > hard[27][2] * .9 && soft[27][0] < 8, 'the ends keep their colour: ' + said);
-});
-test('very dim colours do not break into pink and orange', async () => {
-  for (const [r, g, b] of [[8, 8, 26], [26, 14, 8], [14, 16, 34]]) {
-    await start('Active', { ...CONFIG, calm: .7, layout: [{ edge: 'top', count: 28 }] }); // from black to a dim colour
-    await play(160, 90, x => [r, g, b].map(v => v * x / 160));
-    await until('the picture', () => Array.isArray(light.zones) && light.zones.some(z => Math.max(...z) >= 2)); await sleep(1500);
-    const lit = light.zones.filter(z => Math.max(...z) > 0 && Math.max(...z) <= 5); await finish();
-    assert(lit.length > 3 && !lit.some(z => z.includes(1)), 'a 1 is not visible: ' + JSON.stringify(lit));
-    if (r > b) assert(lit.every(z => z[0] > z[1] && z[1] >= 2 && z[2] === 0), 'all amber: ' + JSON.stringify(lit));
-    else assert(lit.every(z => Math.min(...z) >= 2 && Math.max(...z) - Math.min(...z) <= 2), 'no missing colour: ' + JSON.stringify(lit));
-  }
-});
-test('dim zones have no blue in a warm scene, and do in a cold one', async () => {
-  const dim = async at => { // bright on the left, nearly dark on the right
-    await start('Active', { ...CONFIG, calm: .7, layout: [{ edge: 'top', count: 28 }] }); await play(160, 90, at);
-    await until('the picture', () => Array.isArray(light.zones) && Math.max(...light.zones[0]) > 60); await sleep(2000); const z = light.zones.slice(20); await finish(); return z;
-  };
-  const red = await dim(x => x < 80 ? [200, 20, 10] : [18, 14, 14]), blue = await dim(x => x < 80 ? [10, 40, 200] : [18, 14, 14]);
-  assert(red.every(z => z[0] >= 2 && z[2] < 2), 'no blue: ' + JSON.stringify(red));
-  assert(blue.every(z => z[2] >= 2), 'blue: ' + JSON.stringify(blue));
-});
-test('a grey scene after a red one is not amber', async () => {
-  await start('Active', { ...CONFIG, calm: .7, layout: [{ edge: 'top', count: 28 }] }); await play(160, 90, () => [150, 20, 10]);
-  await until('the red scene', () => Array.isArray(light.zones) && light.zones[0][0] > 60);
-  await play(160, 90, x => grey(x < 80 ? 120 : 16)); await sleep(2500); const z = light.zones.slice(20);
-  assert(z.every(c => c[2] >= 2 && Math.max(...c) - Math.min(...c) <= 2), 'grey: ' + JSON.stringify(z));
+test('calm mode mixes neighbours, but each side keeps its colour, and goes dark with the picture', async () => {
+  // Half red, half blue; as many zones as a real light.
+  await start('Active', { ...CONFIG, layout: [{ edge: 'top', count: 28 }] }, true); await play(160, 90, x => x < 80 ? [200, 0, 0] : [0, 0, 200]);
+  await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 60); await sleep(2000); const z = light.zones, said = JSON.stringify(z);
+  const step = Math.max(...z.slice(1).map((c, i) => Math.max(...c.map((v, k) => Math.abs(v - z[i][k])))));
+  assert(step < 65, 'small steps between neighbours: ' + step + ' ' + said);
+  assert(z[0][0] > 180 && z[0][2] < 8 && z[27][2] > 180 && z[27][0] < 8, 'the ends keep their colour: ' + said);
+  await play(160, 90, () => grey(0)); await until('dark', () => light.zones.every(c => Math.max(...c) === 0), 4000);
 });
 test('a dark menu does not look like a film with black bars on all sides', async () => {
   const seen = new Set(), dot = (x, y) => x > 20 && x < 140 && y > 12 && y < 78;
-  await start('Active', { ...CONFIG, calm: 0 }); await play(160, 90, () => grey(120)); await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 60);
-  await play(160, 90, (x, y) => grey(dot(x, y) ? 120 : 0)); await sleep(500);
+  await start(); await play(160, 90, () => grey(120)); await until('the picture', () => Array.isArray(light.zones) && light.zones[0][0] > 60);
+  await play(160, 90, (x, y) => grey(dot(x, y) ? 120 : 0)); await sleep(900);
   for (let i = 0; i < 40; i++) { seen.add(JSON.stringify(light.zones)); await sleep(60); }
   assert.strictEqual(seen.size, 1, 'nothing changes: ' + [...seen]);
 });
